@@ -1,0 +1,25 @@
+//@version=5
+strategy("MA Crossover", overlay=true, initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity, default_qty_value=100,
+     commission_type=strategy.commission.percent, commission_value=0.1)
+
+fastLength = input.int(9, "Fast MA length", minval=2, maxval=100)
+slowLength = input.int(21, "Slow MA length", minval=3, maxval=200)
+startDate = input.time(timestamp("01 Dec 2025 00:00 +0000"), "Start date")
+endDate = input.time(timestamp("01 Dec 2026 23:59 +0000"), "End date")
+
+fastMA = ta.sma(close, fastLength)
+slowMA = ta.sma(close, slowLength)
+inDateRange = time >= startDate and time <= endDate
+
+plot(fastMA, "Fast MA", color=#FF6D00)
+plot(slowMA, "Slow MA", color=#43A047)
+
+if inDateRange and ta.crossover(fastMA, slowMA)
+    strategy.entry("Long", strategy.long)
+if inDateRange and ta.crossunder(fastMA, slowMA)
+    strategy.entry("Short", strategy.short)
+if time > endDate and strategy.position_size != 0
+    strategy.close_all(comment="End date")
+
+barcolor(strategy.position_size > 0 ? color.green : strategy.position_size < 0 ? color.red : color.yellow)

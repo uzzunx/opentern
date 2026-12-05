@@ -30,11 +30,17 @@ if [ "${1:-}" = "--remove" ]; then
     exit 0
 fi
 
-cargo build --profile fast -p opentern
+BUILD_DIR=target
+if [ -n "${FLATPAK_ID:-}" ] && command -v flatpak-spawn >/dev/null 2>&1; then
+    BUILD_DIR=target/host
+    flatpak-spawn --host env CARGO_TARGET_DIR="$PWD/$BUILD_DIR" cargo build --profile fast -p opentern
+else
+    cargo build --profile fast -p opentern
+fi
 
 mkdir -p "$BIN_DIR" "$APPS" "$ICONS/scalable/apps"
 # Replace, never write into, a running copy's file.
-install -m 755 target/fast/opentern "$BIN_DIR/.opentern-dev.new"
+install -m 755 "$BUILD_DIR/fast/opentern" "$BIN_DIR/.opentern-dev.new"
 mv -f "$BIN_DIR/.opentern-dev.new" "$BIN_DIR/opentern-dev"
 
 install -m 644 packaging/linux/opentern.svg "$ICONS/scalable/apps/opentern-dev.svg"
