@@ -196,7 +196,8 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
   Strategy Report: **Optimize** (tick inputs, from/to/by; maximize net profit, PF,
   Sharpe, Sortino, % profitable, smallest DD, profit÷DD or CAGR; every combination
   up to 50,000, Random, or Bayesian; a fewest-trades floor; list or heatmap; double-
-  click a row or click a cell to put those inputs on the chart), **Walk-forward**
+  click a row to put those inputs on the chart and open a separate, frozen Strategy
+  Report window for that run; click a heatmap cell to apply its inputs), **Walk-forward**
   (rolling or anchored in-sample/out-of-sample windows, stitched OOS equity,
   efficiency = OOS profit per bar ÷ IS profit per bar), **Monte Carlo** (shuffle or
   bootstrap the closed trades; percentiles, chance of loss/ruin, fan chart),

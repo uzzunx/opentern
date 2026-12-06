@@ -1814,8 +1814,8 @@ msgstr "Двойная EMA"
 msgid "Double-click"
 msgstr "Двойной щелчок"
 
-msgid "Double-click to put these inputs on the chart"
-msgstr "Дважды щёлкните, чтобы применить эти параметры на графике"
+msgid "Double-click to apply and open a report"
+msgstr "Дважды щёлкните, чтобы применить значения и открыть отчёт"
 
 msgid "Down"
 msgstr "Вниз"

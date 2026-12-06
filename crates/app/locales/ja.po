@@ -1814,8 +1814,8 @@ msgstr "二重EMA"
 msgid "Double-click"
 msgstr "ダブルクリック"
 
-msgid "Double-click to put these inputs on the chart"
-msgstr "ダブルクリックでこの入力をチャートに適用"
+msgid "Double-click to apply and open a report"
+msgstr "ダブルクリックして値を適用し、レポートを開く"
 
 msgid "Down"
 msgstr "下"

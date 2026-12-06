@@ -1814,8 +1814,8 @@ msgstr "双重 EMA"
 msgid "Double-click"
 msgstr "双击"
 
-msgid "Double-click to put these inputs on the chart"
-msgstr "双击将这些参数应用到图表"
+msgid "Double-click to apply and open a report"
+msgstr "双击以应用这些值并打开报告"
 
 msgid "Down"
 msgstr "下"

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### New
+- **Keep optimizer reports side by side.** Double-click an optimization result in Strategy Lab to apply its inputs and open a separate Strategy Report window. Each window keeps the trades, chart and metrics from that run while you compare other rows.
+
 ## 0.3.16 (2026-12-05)
 
 Charts for markets and indices, an economic calendar, proxy support (the agent panel too), TradingView-style trade marks for strategies, new Elliott and XABCD patterns, and logos for about 150 more coins and tokenized stocks.

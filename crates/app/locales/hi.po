@@ -1814,8 +1814,8 @@ msgstr "डबल EMA"
 msgid "Double-click"
 msgstr "डबल-क्लिक"
 
-msgid "Double-click to put these inputs on the chart"
-msgstr "ये इनपुट चार्ट पर लगाने के लिए डबल-क्लिक करें"
+msgid "Double-click to apply and open a report"
+msgstr "मान लागू करने और रिपोर्ट खोलने के लिए डबल-क्लिक करें"
 
 msgid "Down"
 msgstr "नीचे"

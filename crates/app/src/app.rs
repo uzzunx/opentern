@@ -90,6 +90,9 @@ pub struct App {
     pub scripts: Vec<crate::scripting::ScriptRun>,
     /// Strategy runs and the Strategy Report's state.
     pub strategies: crate::strategy::Strategies,
+    /// Frozen Strategy Reports opened from Strategy Lab.
+    pub(crate) report_windows: Vec<std::sync::Arc<std::sync::Mutex<crate::strategy::ReportWindow>>>,
+    pub(crate) next_report_window_id: u64,
     /// The paper trading account and its ticket.
     pub paper: crate::paper::Paper,
     /// Alerts, their log and toasts.
@@ -321,6 +324,8 @@ impl App {
             settings: None,
             scripts: Vec::new(),
             strategies: Default::default(),
+            report_windows: Vec::new(),
+            next_report_window_id: 0,
             paper,
             alerts,
             editor: Default::default(),
@@ -2765,6 +2770,7 @@ impl App {
         self.claude_note_click(&ctx);
         self.shortcuts(&ctx);
         self.shell(ui);
+        self.show_report_windows(&ctx);
         self.drawing_bar(&ctx);
         self.favorite_toolbar(&ctx);
         self.modal(&ctx);

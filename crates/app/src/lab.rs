@@ -1385,11 +1385,12 @@ impl App {
     // ---- results
 
     fn lab_opt_results(&mut self, ui: &mut Ui, t: &Theme) {
-        let Some((setup, outcome, _)) = &self.lab.opt else {
+        let Some((setup, outcome, uid)) = &self.lab.opt else {
             return;
         };
         let setup = setup.clone();
-        let mut apply: Option<Vec<PValue>> = None;
+        let uid = *uid;
+        let mut apply: Option<(Vec<PValue>, bool)> = None;
         // Headline: the best run, and how to look at the rest.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -1415,7 +1416,7 @@ impl App {
                             .on_hover_text(tr("Put the best inputs on the chart's strategy"))
                             .clicked()
                         {
-                            apply = Some(b.values.clone());
+                            apply = Some((b.values.clone(), false));
                         }
                         ui.add_space(6.0);
                         let text = trf!(
@@ -1447,23 +1448,34 @@ impl App {
         };
         match view {
             OptView::List => {
-                if let Some(v) = self.opt_list(ui, t, &setup) {
-                    apply = Some(v);
+                if let Some(action) = self.opt_list(ui, t, &setup) {
+                    apply = Some(action);
                 }
             }
             OptView::Heatmap => {
                 if let Some(v) = self.opt_heatmap(ui, t, &setup) {
-                    apply = Some(v);
+                    apply = Some((v, false));
                 }
             }
         }
-        if let Some(v) = apply {
+        if let Some((v, open_report)) = apply {
+            let title = setup
+                .params
+                .iter()
+                .zip(&v)
+                .map(|(p, value)| format!("{} {value}", p.title))
+                .collect::<Vec<_>>()
+                .join(", ");
             self.lab_apply(&v);
+            if open_report && self.lab.status == nt!("Applied to the chart.") {
+                self.refresh_strategies();
+                self.open_optimized_report(uid, title);
+            }
         }
     }
 
-    /// The trials as a table; a click selects, a double-click applies.
-    fn opt_list(&mut self, ui: &mut Ui, t: &Theme, setup: &Setup) -> Option<Vec<PValue>> {
+    /// The trials as a table; a double-click applies the inputs and opens a report.
+    fn opt_list(&mut self, ui: &mut Ui, t: &Theme, setup: &Setup) -> Option<(Vec<PValue>, bool)> {
         let (_, outcome, _) = self.lab.opt.as_ref()?;
         let mut apply = None;
         let score_col = setup.objective != Objective::NetProfit;
@@ -1563,11 +1575,11 @@ impl App {
                             );
                         }
                         if resp.double_clicked() {
-                            apply = Some(trial.values.clone());
+                            apply = Some((trial.values.clone(), true));
                         } else if resp.clicked() {
                             self.lab.selected = Some(i);
                         }
-                        resp.on_hover_text(tr("Double-click to put these inputs on the chart"));
+                        resp.on_hover_text(tr("Double-click to apply and open a report"));
                     }
                 });
         });
@@ -2323,7 +2335,7 @@ if ta.crossunder(ta.sma(close, fast), ta.sma(close, slow))
     /// The whole flow in the real app: Strategy settings override the
     /// script's properties, and every lab mode runs and shows its results.
     #[test]
-    fn strategy_settings_and_every_lab_mode() {
+    fn strategy_settings_lab_modes_and_frozen_report_windows() {
         let mut d = crate::drive::Driver::new("lab");
         let dir = d.app.scripts_dir();
         std::fs::create_dir_all(&dir).unwrap();
@@ -2376,6 +2388,10 @@ if ta.crossunder(ta.sma(close, fast), ta.sma(close, slow))
                 .first()
                 .is_some_and(|r| (r.report.all.net_profit - best.summary.net_profit).abs() < 1e-6)
         });
+        d.app
+            .open_optimized_report(uid, format!("Fast {}, Slow {}", best.values[0], best.values[1]));
+        assert_eq!(d.app.report_windows.len(), 1);
+        d.frame(vec![]);
         d.app.lab.view = OptView::Heatmap;
         for _ in 0..3 {
             d.frame(vec![]);

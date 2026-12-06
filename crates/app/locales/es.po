@@ -1814,8 +1814,8 @@ msgstr "EMA doble"
 msgid "Double-click"
 msgstr "Doble clic"
 
-msgid "Double-click to put these inputs on the chart"
-msgstr "Doble clic para llevar estos parámetros al gráfico"
+msgid "Double-click to apply and open a report"
+msgstr "Doble clic para aplicar los valores y abrir un informe"
 
 msgid "Down"
 msgstr "Bajista"

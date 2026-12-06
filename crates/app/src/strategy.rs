@@ -13,14 +13,29 @@ use opentern_core::{Bar, Symbol, Timeframe};
 use opentern_engine::{Broker, Order, OrderKind, Props, Report, Trade};
 use opentern_pine::PineStudy;
 use opentern_series::study::Instance;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct StrategyRun {
     pub uid: u64,
     pub name: String,
     pub broker: Broker,
     pub report: Report,
     pub curves: crate::equity::Curves,
+}
+
+pub(crate) struct ReportWindow {
+    id: u64,
+    title: String,
+    run: StrategyRun,
+    bars: Vec<Bar>,
+    symbol: String,
+    timeframe: String,
+    fmt: Fmt,
+    tab: ReportTab,
+    equity: crate::equity::View,
+    colors: [Option<opentern_series::Rgba>; 3],
+    closed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -252,6 +267,74 @@ pub fn marks(b: &Broker) -> TradeMarks {
 }
 
 impl App {
+    pub(crate) fn open_optimized_report(&mut self, uid: u64, parameters: String) {
+        let Some(run) = self.strategies.runs.iter().find(|run| run.uid == uid) else {
+            self.lab.status = nt!("The strategy isn't on the chart any more.").into();
+            return;
+        };
+        let id = self.next_report_window_id;
+        self.next_report_window_id = self.next_report_window_id.wrapping_add(1);
+        let colors = self.strategies.colors.unwrap_or_else(|| {
+            crate::equity::parse_colors(&self.store.value(crate::equity::COLORS_KEY).unwrap_or_default())
+        });
+        let title = format!("{} — {} — {parameters}", tr("Strategy Report"), run.name);
+        self.report_windows.push(Arc::new(Mutex::new(ReportWindow {
+            id,
+            title,
+            run: run.clone(),
+            bars: self.chart.bars.clone(),
+            symbol: self.chart.symbol.id.clone(),
+            timeframe: self.chart.tf.label(),
+            fmt: Fmt {
+                ccy: if self.chart.symbol.currency.is_empty() {
+                    "USD".into()
+                } else {
+                    self.chart.symbol.currency.clone()
+                },
+                tz: self.chart.tz.clone(),
+            },
+            tab: self.strategies.tab,
+            equity: self.strategies.equity.clone(),
+            colors,
+            closed: false,
+        })));
+    }
+
+    pub(crate) fn show_report_windows(&mut self, ctx: &egui::Context) {
+        let theme = self.theme.current;
+        for state in &self.report_windows {
+            let (id, title) = {
+                let report = state.lock().unwrap_or_else(|e| e.into_inner());
+                (report.id, report.title.clone())
+            };
+            let state = Arc::clone(state);
+            let parent_ctx = ctx.clone();
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of(("optimized-report", id)),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([1120.0, 760.0])
+                    .with_min_inner_size([760.0, 520.0]),
+                move |ui, _| {
+                    let mut report = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if ui.ctx().input(|i| i.viewport().close_requested()) {
+                        report.closed = true;
+                        parent_ctx.request_repaint();
+                        return;
+                    }
+                    egui::Frame::new()
+                        .fill(theme.bg)
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| frozen_report(ui, &theme, &mut report));
+                },
+            );
+        }
+        self.report_windows.retain(|state| {
+            let report = state.lock().unwrap_or_else(|e| e.into_inner());
+            !report.closed
+        });
+    }
+
     /// Rebuilds the strategy runs when the data, the studies or a Python
     /// result changed (never every frame), and the chart's trade marks.
     pub(crate) fn refresh_strategies(&mut self) {
@@ -509,6 +592,53 @@ impl App {
     }
 }
 
+fn frozen_report(ui: &mut Ui, t: &Theme, report: &mut ReportWindow) {
+    let narrow = ui.available_width() < 980.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if !narrow {
+            ui.label(egui::RichText::new(&report.run.name).font(theme::semibold(13.0)));
+            ui.add_space(10.0);
+        }
+        let room = ui.available_width().max(60.0);
+        crate::widgets::tab_scroll(ui, "frozen-report-tabs", report.tab, room, |ui, reveal| {
+            ui.horizontal(|ui| {
+                for tab in ReportTab::ALL {
+                    let title = tr(if narrow { tab.short() } else { tab.title() });
+                    let active = report.tab == tab;
+                    let response = small_button(ui, t, title, active);
+                    if active && reveal {
+                        response.scroll_to_me(Some(Align::Center));
+                    }
+                    if response.clicked() {
+                        report.tab = tab;
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(8.0);
+    let colors = crate::equity::colors(t, &report.colors);
+    match report.tab {
+        ReportTab::Overview => {
+            let _ = overview(ui, t, &report.run, &mut report.equity, colors, &report.fmt);
+        }
+        ReportTab::Performance => performance(ui, t, &report.run.report, &report.fmt),
+        ReportTab::Trades => trades_analysis(ui, t, &report.run.report, &report.fmt),
+        ReportTab::Ratios => ratios(ui, t, &report.run.report, &report.fmt),
+        ReportTab::List => list_of_trades(ui, t, &report.run.broker, &report.fmt),
+        ReportTab::Properties => properties(
+            ui,
+            t,
+            &report.run,
+            &report.bars,
+            &report.symbol,
+            &report.timeframe,
+            &report.fmt,
+        ),
+    }
+}
+
 /// TradingView's "List of trades" columns, one row per entry and exit.
 pub fn trades_csv(b: &Broker, tz: &jiff::tz::TimeZone) -> String {
     let mut out =
@@ -559,6 +689,7 @@ pub(crate) fn time_text(ms: i64, tz: &jiff::tz::TimeZone) -> String {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
 pub(crate) struct Fmt {
     pub ccy: String,
     pub tz: jiff::tz::TimeZone,
@@ -1114,6 +1245,51 @@ mod tests {
             close: 100.0,
             volume: 1.0,
         })
+    }
+
+    #[test]
+    fn report_window_keeps_the_run_it_was_opened_with() {
+        let mut bars = vec![Bar {
+            time: 0,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.0,
+            volume: 1.0,
+        }];
+        let mut current = StrategyRun {
+            uid: 1,
+            name: "Strategy".into(),
+            broker: Broker::default(),
+            report: Report::default(),
+            curves: crate::equity::Curves::default(),
+        };
+        current.broker.equity.push(10_000.0);
+        current.report.all.net_profit = 100.0;
+        let frozen = ReportWindow {
+            id: 0,
+            title: "Strategy Report".into(),
+            run: current.clone(),
+            bars: bars.clone(),
+            symbol: "BINANCE:BTCUSDT".into(),
+            timeframe: "1h".into(),
+            fmt: Fmt {
+                ccy: "USD".into(),
+                tz: jiff::tz::TimeZone::UTC,
+            },
+            tab: ReportTab::Overview,
+            equity: crate::equity::View::default(),
+            colors: [None; 3],
+            closed: false,
+        };
+
+        current.report.all.net_profit = 123.0;
+        current.broker.equity.push(10_123.0);
+        bars[0].close = 123.0;
+
+        assert_eq!(frozen.run.report.all.net_profit, 100.0);
+        assert_eq!(frozen.run.broker.equity, [10_000.0]);
+        assert_eq!(frozen.bars[0].close, 100.0);
     }
 
     #[test]
