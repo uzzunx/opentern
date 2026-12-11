@@ -13,6 +13,9 @@ pub struct Bar {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+    /// Exact traded value in the quote currency; absent when not supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_volume: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -149,6 +152,9 @@ fn utc() -> String {
 impl Symbol {
     /// A symbol known only by its id, until its details load.
     pub fn bare(id: &str) -> Symbol {
+        if let Some(perp) = oi_perp(id) {
+            return open_interest(&Symbol::bare(perp));
+        }
         let crypto = id.starts_with("BINANCE:");
         let forex = id.starts_with("FX:");
         Symbol {
@@ -641,8 +647,8 @@ pub fn commodity_of(s: &Symbol) -> Option<&'static str> {
         "SI" | "XAG" => "silver",
         "PL" | "XPT" => "platinum",
         "PA" | "XPD" => "palladium",
-        "HG" | "XCU" => "copper",
-        "CL" | "WTICO" => "wti",
+        "HG" | "XCU" | "COPPER" => "copper",
+        "CL" | "WTICO" | "WTI" => "wti",
         "BRN" | "BZ" | "BCO" => "brent",
         "NG" | "NATGAS" => "natgas",
         "RB" => "gasoline",
@@ -659,9 +665,238 @@ pub fn commodity_of(s: &Symbol) -> Option<&'static str> {
     })
 }
 
+/// What a perpetual on a crypto exchange follows when it isn't a coin, as
+/// the exchange's list says: a share or fund (`BINANCE:NVDAUSDT.P`), a
+/// commodity (`XAUUSDT.P`) or a currency pair (`EURUSDUSDT.P`). It's kept
+/// in the description ("NVDA / USDT Stock Perpetual"), which travels with
+/// the symbol into watchlists and layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Follows {
+    Stock,
+    Commodity,
+    Forex,
+}
+
+impl Follows {
+    fn word(self) -> &'static str {
+        match self {
+            Follows::Stock => "Stock",
+            Follows::Commodity => "Commodity",
+            Follows::Forex => "Forex",
+        }
+    }
+}
+
+/// A perpetual's description: "BTC / USDT Perpetual", "NVDA / USDT Stock
+/// Perpetual".
+pub fn perp_description(base: &str, quote: &str, follows: Option<Follows>) -> String {
+    match follows {
+        Some(f) => format!("{base} / {quote} {} Perpetual", f.word()),
+        None => format!("{base} / {quote} Perpetual"),
+    }
+}
+
+/// The exchanges whose perpetuals' open interest Opentern charts.
+pub const OI_EXCHANGES: [&str; 4] = ["BINANCE", "BYBIT", "OKX", "HYPERLIQUID"];
+
+/// The perpetual an open interest ticker is about (TradingView's name:
+/// the perpetual's id and `_OI`): "BINANCE:BTCUSDT.P_OI" →
+/// "BINANCE:BTCUSDT.P". None for any other id.
+pub fn oi_perp(id: &str) -> Option<&str> {
+    let perp = id.strip_suffix("_OI")?;
+    let (ex, t) = perp.split_once(':')?;
+    (OI_EXCHANGES.contains(&ex) && t.len() > 2 && t.ends_with(".P")).then_some(perp)
+}
+
+/// Whether an exchange's open interest is in US dollars (OKX's and
+/// Hyperliquid's, as TradingView has them) rather than in the coin
+/// (Binance's and Bybit's): scripts written for TradingView convert by
+/// exchange, so the units have to match.
+pub fn oi_in_usd(exchange: &str) -> bool {
+    matches!(exchange, "OKX" | "HYPERLIQUID")
+}
+
+/// A perpetual's coin: from its description ("BTC / USDT Perpetual"), else
+/// its ticker ("BTCUSDT.P", "XYZ_GOLDUSDC.P").
+fn perp_coin(perp: &Symbol) -> String {
+    if let Some((base, _)) = perp.description.split_once(" / ")
+        && !base.trim().is_empty()
+    {
+        return base.trim().to_string();
+    }
+    let t = perp.ticker().trim_end_matches(".P");
+    let t = t.split_once('_').map_or(t, |(_, c)| c);
+    ["USDT0", "USDT", "USDC", "USDH", "USDE", "USD"]
+        .iter()
+        .find_map(|q| t.strip_suffix(q).filter(|c| !c.is_empty()))
+        .unwrap_or(t)
+        .to_string()
+}
+
+/// The open interest ticker of a perpetual: its id and `_OI`, counted in
+/// the coin or in dollars as [`oi_in_usd`] says.
+pub fn open_interest(perp: &Symbol) -> Symbol {
+    let usd = oi_in_usd(perp.exchange());
+    let coin = perp_coin(perp);
+    let name = if perp.description.is_empty() {
+        perp.ticker().to_string()
+    } else {
+        perp.description.clone()
+    };
+    let unit = if usd { "USD" } else { coin.as_str() };
+    Symbol {
+        id: format!("{}_OI", perp.id),
+        description: format!("{name} Open Interest ({unit})"),
+        kind: AssetKind::Crypto,
+        currency: unit.to_string(),
+        tick_size: if usd {
+            1.0
+        } else if perp.min_qty > 0.0 {
+            perp.min_qty
+        } else {
+            0.001
+        },
+        min_qty: 0.0,
+        timezone: utc(),
+    }
+}
+
+/// What a crypto exchange's perpetual follows, from its description
+/// ([`perp_description`]); None for a coin's.
+pub fn perp_follows(s: &Symbol) -> Option<Follows> {
+    if s.kind != AssetKind::Crypto || !s.ticker().ends_with(".P") {
+        return None;
+    }
+    let rest = s.description.strip_suffix(" Perpetual")?;
+    [Follows::Stock, Follows::Commodity, Follows::Forex]
+        .into_iter()
+        .find(|f| rest.ends_with(&format!(" {}", f.word())))
+}
+
+/// What symbol search is narrowed to: a kind, exchanges (ids' prefixes,
+/// `BINANCE`; none is all), spot or perpetuals. Kept between searches and
+/// runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilter {
+    #[serde(default)]
+    pub kind: Option<AssetKind>,
+    #[serde(default)]
+    pub exchanges: Vec<String>,
+    /// `Some(true)`: perpetuals only; `Some(false)`: spot pairs only.
+    #[serde(default)]
+    pub perp: Option<bool>,
+}
+
+impl SearchFilter {
+    /// Whether `s` gets through.
+    pub fn admits(&self, s: &Symbol) -> bool {
+        // Open interest is about perpetuals: it shows with them.
+        let perp = s.kind == AssetKind::Crypto && (s.ticker().ends_with(".P") || oi_perp(&s.id).is_some());
+        self.kind.is_none_or(|k| s.kind == k)
+            && (self.exchanges.is_empty() || self.exchanges.iter().any(|e| s.exchange() == e))
+            && self.perp.is_none_or(|p| s.kind == AssetKind::Crypto && perp == p)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self == &SearchFilter::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_interest_tickers() {
+        assert_eq!(oi_perp("BINANCE:BTCUSDT.P_OI"), Some("BINANCE:BTCUSDT.P"));
+        assert_eq!(
+            oi_perp("HYPERLIQUID:XYZ_GOLDUSDC.P_OI"),
+            Some("HYPERLIQUID:XYZ_GOLDUSDC.P")
+        );
+        // Spot pairs, unknown exchanges and plain tickers have none.
+        for id in [
+            "BINANCE:BTCUSDT_OI",
+            "COINBASE:BTCUSD.P_OI",
+            "BINANCE:BTCUSDT.P",
+            "BTCUSDT.P_OI",
+            "BYBIT:.P_OI",
+        ] {
+            assert_eq!(oi_perp(id), None, "{id}");
+        }
+        let perp = Symbol {
+            id: "BYBIT:SOLUSDT.P".into(),
+            description: "SOL / USDT Perpetual".into(),
+            kind: AssetKind::Crypto,
+            currency: "USDT".into(),
+            tick_size: 0.01,
+            min_qty: 0.1,
+            timezone: "UTC".into(),
+        };
+        let oi = open_interest(&perp);
+        assert_eq!(oi.id, "BYBIT:SOLUSDT.P_OI");
+        assert_eq!(oi.description, "SOL / USDT Perpetual Open Interest (SOL)");
+        assert_eq!((oi.currency.as_str(), oi.tick_size), ("SOL", 0.1));
+        // OKX and Hyperliquid count dollars, as TradingView does.
+        let okx = Symbol::bare("OKX:ETHUSDT.P_OI");
+        assert_eq!(
+            (okx.kind, okx.currency.as_str(), okx.tick_size),
+            (AssetKind::Crypto, "USD", 1.0)
+        );
+        assert_eq!(okx.description, "ETHUSDT.P Open Interest (USD)");
+        let gold = Symbol::bare("HYPERLIQUID:XYZ_GOLDUSDC.P_OI");
+        assert_eq!(gold.currency, "USD");
+        assert_eq!(perp_coin(&Symbol::bare("HYPERLIQUID:XYZ_GOLDUSDC.P")), "GOLD");
+        // They show with the perpetuals in search.
+        let perps = SearchFilter {
+            perp: Some(true),
+            ..Default::default()
+        };
+        assert!(perps.admits(&oi));
+    }
+
+    #[test]
+    fn search_filters_by_kind_exchange_and_type() {
+        let coin = |id: &str| Symbol {
+            kind: AssetKind::Crypto,
+            ..Symbol::bare(id)
+        };
+        let (spot, perp, aapl) = (
+            coin("BINANCE:BTCUSDT"),
+            coin("BINANCE:BTCUSDT.P"),
+            Symbol::bare("NASDAQ:AAPL"),
+        );
+        let f = |kind, exchanges: &[&str], perp| SearchFilter {
+            kind,
+            exchanges: exchanges.iter().map(|e| e.to_string()).collect(),
+            perp,
+        };
+        let all = SearchFilter::default();
+        assert!(all.is_empty() && all.admits(&spot) && all.admits(&aapl));
+        let perps = f(None, &[], Some(true));
+        assert!(perps.admits(&perp) && !perps.admits(&spot) && !perps.admits(&aapl));
+        let spots = f(None, &["BINANCE"], Some(false));
+        assert!(spots.admits(&spot) && !spots.admits(&perp));
+        assert!(!f(Some(AssetKind::Stock), &["BINANCE"], None).admits(&spot));
+        assert!(f(Some(AssetKind::Stock), &["NASDAQ"], None).admits(&aapl));
+        // Several exchanges: any of them.
+        let two = f(None, &["BYBIT", "NASDAQ"], None);
+        assert!(two.admits(&aapl) && !two.admits(&spot));
+    }
+
+    #[test]
+    fn perpetuals_say_what_they_follow() {
+        let perp = |id: &str, f| Symbol {
+            description: perp_description("NVDA", "USDT", f),
+            kind: AssetKind::Crypto,
+            ..Symbol::bare(id)
+        };
+        let nvda = perp("BYBIT:NVDAUSDT.P", Some(Follows::Stock));
+        assert_eq!(nvda.description, "NVDA / USDT Stock Perpetual");
+        assert_eq!(perp_follows(&nvda), Some(Follows::Stock));
+        assert_eq!(perp_follows(&perp("BYBIT:NVDAUSDT.P", None)), None);
+        // Only a perpetual: a spot pair's name doesn't count.
+        assert_eq!(perp_follows(&perp("BYBIT:NVDAUSDT", Some(Follows::Stock))), None);
+    }
 
     #[test]
     fn hyperliquid_steps_follow_the_live_price() {

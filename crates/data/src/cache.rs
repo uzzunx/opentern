@@ -3,7 +3,7 @@
 //! again) and because each data thread opens its own connection to it.
 
 use opentern_core::{AssetKind, Bar, Symbol, Timeframe};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
@@ -138,6 +138,16 @@ impl Cache {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        let has_quote_volume = conn
+            .prepare("SELECT 1 FROM pragma_table_info('bars') WHERE name = 'qv'")?
+            .exists([])?;
+        if !has_quote_volume {
+            // As for `lot` below: another thread may have added it since.
+            match conn.execute_batch("ALTER TABLE bars ADD COLUMN qv REAL") {
+                Err(e) if e.to_string().contains("duplicate column") => {}
+                r => r?,
+            }
+        }
         // Added later: the symbol's minimum quantity (lot step).
         let has_lot: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('symbols') WHERE name = 'lot'")?
@@ -154,7 +164,7 @@ impl Cache {
         // unadjusted prices: download them once more.
         const BARS_VERSION: &str = "2";
         let c = Cache { conn };
-        if c.meta("bars_version").as_deref() != Some(BARS_VERSION) {
+        if c.meta("bars_version")?.as_deref() != Some(BARS_VERSION) {
             c.conn.execute("DELETE FROM bars", [])?;
             c.set_meta("bars_version", BARS_VERSION)?;
         }
@@ -164,21 +174,51 @@ impl Cache {
         // weekly and monthly charts a "week" or "month" starting on the day
         // it was fetched (weeks and months are built from days now, so
         // Yahoo's are fetched again whole). Remove those once.
-        if c.meta("yahoo_now_points").is_none() {
+        if c.meta("yahoo_now_points")?.is_none() {
             c.drop_yahoo_now_points()?;
             c.set_meta("yahoo_now_points", "1")?;
         }
         // Alpaca's intraday bars used to keep pre-market and after hours in
         // the regular-hours series (EXT off): remove those once (Nov 2026).
-        if c.meta("us_regular_only").is_none() {
+        if c.meta("us_regular_only")?.is_none() {
             c.drop_us_extended_bars()?;
             c.set_meta("us_regular_only", "1")?;
         }
+        // Bars saved before turnover was kept (Dec 2026) lack it: the
+        // exchanges that report it serve their whole history again, so
+        // their bars are fetched once more.
+        if c.meta("turnover")?.is_none() {
+            c.conn.execute(
+                "DELETE FROM bars WHERE sym LIKE 'BINANCE:%' OR sym LIKE 'BYBIT:%' OR sym LIKE 'OKX:%'
+                   OR sym LIKE 'KRAKEN:%'",
+                [],
+            )?;
+            c.set_meta("turnover", "1")?;
+        }
+        // OANDA's 2h-and-longer bars saved before its days ran 17:00 to
+        // 17:00 New York (Dec 2026) were on UTC days: fetched again.
+        if c.meta("oanda_forex_day")?.is_none() {
+            c.conn.execute(
+                "DELETE FROM bars WHERE sym LIKE 'OANDA:%'
+                   AND tf IN ('2h', '4h', '6h', '8h', '12h', '1D', '1W', '1M')",
+                [],
+            )?;
+            c.set_meta("oanda_forex_day", "1")?;
+        }
         // Extended-hours series saved before stray prints were trimmed
         // (`yahoo::trim_bad_prints`, Nov 2026): fetched again.
-        if c.meta("ext_trimmed").is_none() {
+        if c.meta("ext_trimmed")?.is_none() {
             c.conn.execute("DELETE FROM bars WHERE sym LIKE '%#ext'", [])?;
             c.set_meta("ext_trimmed", "1")?;
+        }
+        // Coinbase answered some requests with bars from the future
+        // (`Coinbase::window`, Dec 2026); ones saved before the fix go.
+        if c.meta("coinbase_future")?.is_none() {
+            c.conn.execute(
+                "DELETE FROM bars WHERE sym LIKE 'COINBASE:%' AND t > ?1",
+                params![crate::provider::now_ms()],
+            )?;
+            c.set_meta("coinbase_future", "1")?;
         }
         Ok(c)
     }
@@ -247,9 +287,9 @@ impl Cache {
 
     /// The newest `limit` bars, oldest first.
     pub fn last(&self, sym: &str, tf: Timeframe, limit: usize) -> Result<Vec<Bar>> {
-        let mut q = self
-            .conn
-            .prepare_cached("SELECT t, o, h, l, c, v FROM bars WHERE sym = ?1 AND tf = ?2 ORDER BY t DESC LIMIT ?3")?;
+        let mut q = self.conn.prepare_cached(
+            "SELECT t, o, h, l, c, v, qv FROM bars WHERE sym = ?1 AND tf = ?2 ORDER BY t DESC LIMIT ?3",
+        )?;
         let mut bars: Vec<Bar> = q
             .query_map(params![sym, tf.label(), limit as i64], row_bar)?
             .collect::<Result<_>>()?;
@@ -260,7 +300,7 @@ impl Cache {
     /// Up to `limit` bars older than `before`, oldest first.
     pub fn before(&self, sym: &str, tf: Timeframe, before: i64, limit: usize) -> Result<Vec<Bar>> {
         let mut q = self.conn.prepare_cached(
-            "SELECT t, o, h, l, c, v FROM bars WHERE sym = ?1 AND tf = ?2 AND t < ?3 ORDER BY t DESC LIMIT ?4",
+            "SELECT t, o, h, l, c, v, qv FROM bars WHERE sym = ?1 AND tf = ?2 AND t < ?3 ORDER BY t DESC LIMIT ?4",
         )?;
         let mut bars: Vec<Bar> = q
             .query_map(params![sym, tf.label(), before, limit as i64], row_bar)?
@@ -273,11 +313,21 @@ impl Cache {
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut q = tx.prepare_cached(
-                "INSERT OR REPLACE INTO bars (sym, tf, t, o, h, l, c, v) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT OR REPLACE INTO bars (sym, tf, t, o, h, l, c, v, qv) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             let tf = tf.label();
             for b in bars {
-                q.execute(params![sym, tf, b.time, b.open, b.high, b.low, b.close, b.volume])?;
+                q.execute(params![
+                    sym,
+                    tf,
+                    b.time,
+                    b.open,
+                    b.high,
+                    b.low,
+                    b.close,
+                    b.volume,
+                    b.quote_volume
+                ])?;
             }
         }
         tx.commit()
@@ -338,10 +388,13 @@ impl Cache {
         .collect()
     }
 
-    pub fn meta(&self, key: &str) -> Option<String> {
+    /// A stored value (`None`: never set). A failed read is an error, not
+    /// `None`: the one-time upgrades in [`Cache::open`] would take it for
+    /// "not done yet" and clear bars again (issue #59).
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
         self.conn
             .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
-            .ok()
+            .optional()
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -360,6 +413,7 @@ fn row_bar(r: &rusqlite::Row) -> rusqlite::Result<Bar> {
         high: r.get(2)?,
         low: r.get(3)?,
         close: r.get(4)?,
+        quote_volume: r.get(6)?,
         volume: r.get(5)?,
     })
 }
@@ -390,6 +444,53 @@ mod open_race_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn exact_turnover_survives_cache_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let tf = Timeframe::parse("1m").unwrap();
+        let bar = Bar {
+            time: 1,
+            open: 1.0,
+            high: 4.0,
+            low: 1.0,
+            close: 3.0,
+            volume: 10.0,
+            quote_volume: Some(21.5),
+        };
+        cache.save("BINANCE:TESTUSDT", tf, &[bar]).unwrap();
+        assert_eq!(cache.last("BINANCE:TESTUSDT", tf, 10).unwrap(), vec![bar]);
+    }
+
+    /// Once: Coinbase bars from the future go; others' and past ones stay.
+    #[test]
+    fn coinbase_bars_from_the_future_go_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let tf = Timeframe::parse("1h").unwrap();
+        let now = crate::provider::now_ms();
+        let bar = |time: i64| Bar {
+            time,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 0.0,
+            quote_volume: None,
+        };
+        {
+            let c = Cache::open(dir.path()).unwrap();
+            c.conn
+                .execute("DELETE FROM meta WHERE key = 'coinbase_future'", [])
+                .unwrap();
+            let ahead = [bar(now - 3_600_000), bar(now + 3_600_000), bar(now + 7_200_000)];
+            c.save("COINBASE:BTCUSD", tf, &ahead).unwrap();
+            c.save("KRAKEN:BTCUSD", tf, &ahead).unwrap();
+        }
+        let c = Cache::open(dir.path()).unwrap();
+        assert_eq!(c.last("COINBASE:BTCUSD", tf, 10).unwrap(), vec![bar(now - 3_600_000)]);
+        assert_eq!(c.last("KRAKEN:BTCUSD", tf, 10).unwrap().len(), 3);
+    }
+
     /// Once: US stocks' regular-hours series lose bars outside the session
     /// (Alpaca kept them); `#ext` series and crypto keep theirs.
     #[test]
@@ -403,6 +504,7 @@ mod tests {
             high: 1.0,
             low: 1.0,
             close: 1.0,
+            quote_volume: None,
             volume: 1.0,
         };
         // Monday 30 Nov 2026: 13:00Z is pre-market, 15:00Z regular.
@@ -438,6 +540,7 @@ mod tests {
                 high: 2.0,
                 low: 0.5,
                 close: 1.5,
+                quote_volume: None,
                 volume: 3.0,
             })
             .collect();
@@ -463,6 +566,7 @@ mod tests {
                 high: 2.0,
                 low: 0.5,
                 close: 1.5,
+                quote_volume: None,
                 volume: 3.0,
             })
             .collect();
@@ -495,6 +599,7 @@ mod tests {
             high: if flat { 1.0 } else { 2.0 },
             low: if flat { 1.0 } else { 0.5 },
             close: 1.0,
+            quote_volume: None,
             volume: if flat { 0.0 } else { 5.0 },
         };
         let close = 1_794_430_800_000; // 11 Nov 2026 21:00 UTC, NYSE's close
@@ -548,6 +653,7 @@ mod tests {
                 high: 2.0,
                 low: 0.5,
                 close: i as f64,
+                quote_volume: None,
                 volume: 1.0,
             })
             .collect();

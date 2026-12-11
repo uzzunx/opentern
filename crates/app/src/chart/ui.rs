@@ -8,7 +8,7 @@ use super::scale;
 use super::style::{Palette, SeriesKind, c32};
 use super::{Chart, CompareMode, PaneScale, StudyView};
 use crate::format;
-use crate::i18n::{date, tr, trf, trm};
+use crate::i18n::{date, tr, trc, trf, trm};
 use crate::icons::ph;
 use crate::motion;
 use crate::theme::{self, Theme};
@@ -104,6 +104,10 @@ pub struct ChartUi {
     pub alert_drag: Option<(i64, f64)>,
     /// The alerts' price tags as last painted, to right-click or drag.
     pub alert_tags: Vec<(i64, Rect)>,
+    /// Autoscale's last ranges with candles on screen, per pane, for the
+    /// chart (symbol and interval) they were for: out in the empty future
+    /// the price scale holds still on them.
+    held_ranges: (String, Vec<(u64, f64, f64)>),
 }
 
 impl Default for ChartUi {
@@ -124,6 +128,7 @@ impl Default for ChartUi {
             pinned_price: None,
             alert_drag: None,
             alert_tags: Vec::new(),
+            held_ranges: Default::default(),
         }
     }
 }
@@ -234,6 +239,9 @@ fn plot_points<'a>(
     let vals = &s.inst.out.plots[p];
     let cols = &s.inst.out.colors[p];
     let raw = s.inst.out.raw.get(p);
+    // Just after a switch the chart can have more bars than the study's
+    // last run had (a test panicked here under load, Dec 2026).
+    let n = n.min(vals.len());
     // Screen index j shows source index j - off; future bars (offset > 0)
     // can extend past the last real bar.
     let shift = off.max(0) as usize;
@@ -246,7 +254,7 @@ fn plot_points<'a>(
         let i = src as usize;
         let v = vals[i];
         let col = match raw.and_then(|r| r.get(i)).copied().unwrap_or(0) {
-            0 => Col::Pal(cols[i]),
+            0 => Col::Pal(cols.get(i).copied().unwrap_or(0)),
             c => Col::Raw(c),
         };
         v.is_finite().then_some((j, v, col))
@@ -332,6 +340,42 @@ fn autoscale_plot(
                 }
             }
         } else {
+            grow(v);
+        }
+    }
+}
+
+/// Whether a fill is drawn: the script's `display`, and for an editable
+/// one the user's choice too.
+fn fill_shown(s: &StudyView, fi: usize) -> bool {
+    let resolved = s.inst.fill_visible(fi);
+    if s.meta().fills[fi].editable {
+        s.look.fills[fi].visible(resolved)
+    } else {
+        resolved
+    }
+}
+
+/// A shown fill's plots fit on its pane even when they're hidden
+/// themselves, as on TradingView: `display.none` plots that only carry a
+/// fill used to leave the pane at 0 to 1, the fill off it (issue #63).
+fn autoscale_fill(
+    s: &StudyView,
+    fi: usize,
+    pane: u64,
+    first: usize,
+    last: usize,
+    len: usize,
+    mut grow: impl FnMut(f64),
+) {
+    let FillBetween::Plots(a, b) = s.meta().fills[fi].between else {
+        return;
+    };
+    if fill_pane(s, fi) != Some(pane) || !fill_shown(s, fi) {
+        return;
+    }
+    for plot in [a, b] {
+        for (_, v, _) in visible_plot_points(s, plot, first, last, len) {
             grow(v);
         }
     }
@@ -507,6 +551,9 @@ pub fn show(
     }
 
     // ---- horizontal map and visible range
+    let min_right = (5.0f64).min(chart.last_index().max(0.0));
+    let max_right = |chart: &Chart| chart.max_right(plot_all.width());
+    chart.view.right = chart.view.right.clamp(min_right, max_right(chart).max(min_right));
     let n = chart.bars.len();
     let x = XMap {
         right: plot_all.right(),
@@ -522,6 +569,12 @@ pub fn show(
     };
     if chart.wants_more(first_f) {
         actions.push(Action::MoreHistory);
+    }
+    // Scrolled past the newest bar into the empty future: no candles to fit.
+    let only_future = n > 0 && first >= n;
+    let held_key = format!("{}|{}", chart.symbol.id, chart.tf.label());
+    if cui.held_ranges.0 != held_key {
+        cui.held_ranges = (held_key, Vec::new());
     }
 
     // ---- panes
@@ -639,8 +692,14 @@ pub fn show(
                     grow(b.bottom);
                 }
             }
-            if s.meta().placement == Placement::Bottom {
+            // On the price chart, volume and pane indicators moved there
+            // keep scales of their own.
+            if main && s.meta().placement != Placement::Overlay {
                 continue;
+            }
+            // Volume in a pane of its own stands on zero.
+            if s.meta().placement == Placement::Bottom {
+                grow(0.0);
             }
             if !main && first_study {
                 format = s.meta().format;
@@ -656,6 +715,9 @@ pub fn show(
             for pi in 0..s.meta().plots.len() {
                 autoscale_plot(s, pi, pane.id, first, last, n, &mut grow);
             }
+            for fi in 0..s.meta().fills.len() {
+                autoscale_fill(s, fi, pane.id, first, last, n, &mut grow);
+            }
             for h in s.look.hlines.iter().filter(|h| h.visible) {
                 if !main {
                     grow(h.value);
@@ -667,34 +729,32 @@ pub fn show(
                 for pi in 0..s.meta().plots.len() {
                     autoscale_plot(s, pi, pane.id, first, last, n, &mut grow);
                 }
+                for fi in 0..s.meta().fills.len() {
+                    autoscale_fill(s, fi, pane.id, first, last, n, &mut grow);
+                }
             }
         }
         let log = main && chart.log;
-        let (mut alo, mut ahi) = if lo.is_finite() { (lo, hi) } else { (0.0, 1.0) };
-        if log {
-            alo = alo.max(1e-12);
-        }
-        if (ahi - alo).abs() < 1e-12 {
-            let d = if alo == 0.0 { 1.0 } else { alo.abs() * 0.01 };
-            alo -= d;
-            ahi += d;
-        }
-        // Margins: 10% top, 8% bottom, as TradingView; more with labels
-        // (about a label's height at this pane size).
-        let (top_m, bot_m) = if label_lines > 0 {
-            // A bubble: its lines, padding and pointer.
-            let px = 16.0 * label_lines as f32 + 20.0;
-            let extra = (px / rect.height().max(60.0)).min(0.3) as f64;
-            (0.1 + extra, 0.08 + extra)
-        } else {
-            (0.1, 0.08)
-        };
-        let (tlo, thi) = if log { (alo.ln(), ahi.ln()) } else { (alo, ahi) };
-        let span = thi - tlo;
-        let (mlo, mhi) = (tlo - span * bot_m, thi + span * top_m);
-        let (alo, ahi) = if log { (mlo.exp(), mhi.exp()) } else { (mlo, mhi) };
-        let (lo, hi) = if pane.scale.auto {
-            (alo, ahi)
+        let held = cui.held_ranges.1.iter().find(|h| h.0 == pane.id).map(|h| (h.1, h.2));
+        let (lo, hi) = if pane.scale.auto
+            && only_future
+            && let Some(range) = held
+        {
+            range
+        } else if pane.scale.auto {
+            let (lo, hi) = if lo.is_finite() { (lo, hi) } else { (0.0, 1.0) };
+            // A script label needs room for its lines, padding and pointer.
+            let label_room = if label_lines == 0 {
+                0.0
+            } else {
+                f64::from((16.0 * label_lines as f32 + 20.0) / rect.height().max(1.0))
+            };
+            let range = auto_range(&chart.style, lo, hi, log, label_room);
+            if !only_future {
+                cui.held_ranges.1.retain(|h| h.0 != pane.id);
+                cui.held_ranges.1.push((pane.id, range.0, range.1));
+            }
+            range
         } else {
             (pane.scale.lo, pane.scale.hi)
         };
@@ -707,6 +767,7 @@ pub fn show(
                 lo,
                 hi,
                 log,
+                invert: main && chart.invert,
             },
             format,
             pct_base,
@@ -1234,10 +1295,7 @@ pub fn show(
         let _ = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
     }
     // Keep the view sensible: some bars always on screen.
-    let visible_bars = (plot_all.width() / chart.view.bar_w) as f64;
-    let max_right = chart.last_index() + visible_bars * 0.8;
-    let min_right = (5.0f64).min(chart.last_index().max(0.0));
-    chart.view.right = chart.view.right.clamp(min_right, max_right.max(min_right));
+    chart.view.right = chart.view.right.clamp(min_right, max_right(chart).max(min_right));
     // Recompute the map after this frame's changes.
     let x = XMap {
         right: plot_all.right(),
@@ -1252,7 +1310,25 @@ pub fn show(
     }
 
     // ---- grid
-    let ticks = scale::time_ticks(&chart.bars, first, last, chart.view.bar_w, 90.0, chart.tf, &chart.tz);
+    // Out to the right edge, empty future included.
+    let last_slot = if n == 0 {
+        0
+    } else {
+        let edge = x
+            .index(plot_all.right())
+            .ceil()
+            .clamp(0.0, chart.max_right(plot_all.width()));
+        (edge as usize).max(n - 1)
+    };
+    let ticks = scale::time_ticks_by(
+        |i| chart.slot_time(i),
+        first,
+        last_slot,
+        chart.view.bar_w,
+        90.0,
+        chart.tf,
+        &chart.tz,
+    );
     if chart.style.show_grid_vert {
         for tk in &ticks {
             let xx = snap(x.x(tk.index as f64), ppp);
@@ -1350,8 +1426,19 @@ pub fn show(
                 lo: 0.0,
                 hi: vmax.max(1e-12),
                 log: false,
+                invert: false,
             };
             draw_study(&p, &chart.bars, s, 0, &bottom_y, &x, first, last, n, ppp, g.rect);
+        }
+        // Pane indicators moved onto the price chart: their own scale, the
+        // pane's whole height (an RSI over the candles).
+        for s in chart
+            .studies
+            .iter()
+            .filter(|s| s.pane == 0 && s.shown(chart.tf) && s.meta().placement == Placement::Pane)
+        {
+            let own_y = own_study_ymap(chart, s, first, last, n, g.rect);
+            draw_study(&p, &chart.bars, s, 0, &own_y, &x, first, last, n, ppp, g.rect);
         }
         for s in chart.studies.iter().filter(|s| s.shown(chart.tf)) {
             draw_bg(&p, s, 0, &x, first, last, n, g.rect);
@@ -1360,14 +1447,20 @@ pub fn show(
             draw_ext_hours(&p, chart, &x, first, last, g.rect);
         }
         draw_target_band(&p, chart, &g.y, &x, first, last, g.rect);
-        draw_series(&p, chart, &g.y, &x, first, last, ppp, g.rect);
-        draw_compares(&p, chart, &g.y, &x, first, last, &owns);
-        super::profile::paint_overlays(&p, chart, &g.y, &x, first, last, g.rect);
-        for s in chart.studies.iter().filter(|s| {
+        // Indicators on the price pane go behind the bars, as on
+        // TradingView, unless a script sets `behind_chart = false`.
+        let on_main = |s: &&StudyView| {
             s.shown(chart.tf)
                 && ((s.pane == 0 && s.meta().placement == Placement::Overlay)
                     || (s.pane != 0 && s.meta().plots.iter().any(|plot| plot.pane(s.pane) == 0)))
-        }) {
+        };
+        for s in chart.studies.iter().filter(on_main).filter(|s| behind_bars(s)) {
+            draw_study(&p, &chart.bars, s, 0, &g.y, &x, first, last, n, ppp, g.rect);
+        }
+        draw_series(&p, chart, &g.y, &x, first, last, ppp, g.rect);
+        draw_compares(&p, chart, &g.y, &x, first, last, &owns);
+        super::profile::paint_overlays(&p, chart, &g.y, &x, first, last, g.rect);
+        for s in chart.studies.iter().filter(on_main).filter(|s| !behind_bars(s)) {
             draw_study(&p, &chart.bars, s, 0, &g.y, &x, first, last, n, ppp, g.rect);
         }
         if let Some(m) = &chart.marks {
@@ -1518,6 +1611,40 @@ pub fn show(
                         .map(|len| format::countdown(b.time + len - jiff::Timestamp::now().as_millisecond()));
                 tags.push((yy, text, col, countdown, None));
             }
+            // A Long or Short position moved by its body: a line across the
+            // chart at its entry and the entry on the scale, gone when it's
+            // let go. Not while one of its points is dragged: the crosshair
+            // already marks that point, and two lines would be one too many.
+            if let Some(d) = cui
+                .draw
+                .dragging_body()
+                .and_then(|id| chart.drawings.iter().find(|d| d.id == id))
+                .filter(|d| {
+                    matches!(
+                        d.tool,
+                        super::draw::Tool::LongPosition | super::draw::Tool::ShortPosition
+                    )
+                })
+                && let Some(entry) = d.pts.first().map(|a| a.p)
+            {
+                let col = super::draw::POSITION_ENTRY;
+                let yy = g.y.y(entry);
+                if yy >= g.rect.top() && yy <= g.rect.bottom() {
+                    styled_hline(
+                        &clip_painter(g.rect),
+                        g.rect.left(),
+                        g.rect.right(),
+                        snap(yy, ppp),
+                        Stroke::new(1.0, col),
+                        opentern_series::study::LineStyle::Dashed,
+                    );
+                }
+                let text = match g.pct_base {
+                    Some(base) if base > 0.0 => format::signed_pct((entry / base - 1.0) * 100.0),
+                    _ => format::price(entry, prec),
+                };
+                tags.push((yy, text, col, None, None));
+            }
             // Price alerts: an alarm clock and the price on the scale, and a line
             // under the other labels' lines when Alert lines are on (or
             // while its tag is dragged, to show where it's going).
@@ -1594,7 +1721,8 @@ pub fn show(
                 .iter()
                 .filter(|s| s.shown(chart.tf) && s.look.labels_on_scale)
             {
-                if s.meta().placement == Placement::Bottom || n == 0 {
+                // Off the price scale: what has a scale of its own there.
+                if (s.pane == 0 && s.meta().placement != Placement::Overlay) || n == 0 {
                     continue;
                 }
                 for (pi, look) in s.look.plots.iter().enumerate() {
@@ -1854,15 +1982,7 @@ pub fn show(
         }
         // Time label: extrapolated past the last bar.
         let t = if n > 0 && hi >= 0.0 {
-            let i = hi as usize;
-            if i < n {
-                Some(chart.bars[i].time)
-            } else {
-                chart
-                    .tf
-                    .millis()
-                    .map(|len| chart.bars[n - 1].time + (i - (n - 1)) as i64 * len)
-            }
+            chart.slot_time(hi as usize)
         } else {
             None
         };
@@ -2079,7 +2199,7 @@ pub fn show(
             t.text2,
         );
         if resp.on_hover_text(tr("Scroll to the most recent bar")).clicked() {
-            chart.view.right = chart.last_index() + super::RIGHT_MARGIN;
+            chart.view.right = chart.latest_right();
         }
     }
     if !placing
@@ -2101,19 +2221,10 @@ pub fn show(
 
 /// The time at (fractional) bar index `i`, extrapolated past the last bar.
 fn time_at_index(chart: &Chart, i: f64) -> Option<i64> {
-    let n = chart.bars.len();
-    if n == 0 || i < 0.0 {
+    if i < 0.0 {
         return None;
     }
-    let k = i as usize;
-    if k < n {
-        Some(chart.bars[k].time)
-    } else {
-        chart
-            .tf
-            .millis()
-            .map(|len| chart.bars[n - 1].time + (k - (n - 1)) as i64 * len)
-    }
+    chart.slot_time(i as usize)
 }
 
 /// Compared symbols' points on screen bars `first..=last`, in the main
@@ -2177,8 +2288,70 @@ fn draw_compares(
     }
 }
 
+/// Fit prices into the remaining pane height. Script labels may use up to
+/// 70% of that space (split between the two edges).
+fn auto_range(style: &super::ChartStyle, lo: f64, hi: f64, log: bool, label_room: f64) -> (f64, f64) {
+    let (mut lo, mut hi) = if log {
+        (lo.max(1e-12).ln(), hi.max(1e-12).ln())
+    } else {
+        (lo, hi)
+    };
+    if hi - lo < 1e-12 {
+        let d = if log {
+            0.01
+        } else if lo == 0.0 {
+            1.0
+        } else {
+            lo.abs() * 0.01
+        };
+        lo -= d;
+        hi += d;
+    }
+    let top = f64::from(style.top_margin.min(25)) / 100.0;
+    let bottom = f64::from(style.bottom_margin.min(25)) / 100.0;
+    let available = 1.0 - top - bottom;
+    let extra = label_room.min(0.35 * available);
+    let span = (hi - lo) / (available - 2.0 * extra);
+    let (lo, hi) = (lo - span * (bottom + extra), hi + span * (top + extra));
+    if log { (lo.exp(), hi.exp()) } else { (lo, hi) }
+}
+
 /// A compared symbol's own scale over the main pane: fitted to what's in
 /// view (TradingView's margins), or where it was dragged to.
+/// A pane indicator's own scale over the price chart: fitted to what it
+/// shows on screen, with the margins a pane leaves.
+fn own_study_ymap(chart: &Chart, s: &StudyView, first: usize, last: usize, n: usize, rect: Rect) -> YMap {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut grow = |v: f64| {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    };
+    for pi in 0..s.meta().plots.len() {
+        autoscale_plot(s, pi, 0, first, last, n, &mut grow);
+    }
+    for fi in 0..s.meta().fills.len() {
+        autoscale_fill(s, fi, 0, first, last, n, &mut grow);
+    }
+    for h in s.look.hlines.iter().filter(|h| h.visible) {
+        grow(h.value);
+    }
+    let (lo, hi) = if lo.is_finite() {
+        auto_range(&chart.style, lo, hi, false, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+    YMap {
+        top: rect.top(),
+        bottom: rect.bottom(),
+        lo,
+        hi,
+        log: false,
+        invert: false,
+    }
+}
+
 fn own_ymap(chart: &Chart, c: &super::Compare, first: usize, last: usize, rect: Rect) -> YMap {
     let n = chart.bars.len();
     let log = c.log;
@@ -2188,11 +2361,7 @@ fn own_ymap(chart: &Chart, c: &super::Compare, first: usize, last: usize, rect: 
             .filter(|v| !log || *v > 0.0)
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
         if lo.is_finite() {
-            // Margins as the main scale's, in log space when log.
-            let (tl, th) = if log { (lo.ln(), hi.ln()) } else { (lo, hi) };
-            let span = (th - tl).max(th.abs() * 1e-6).max(1e-12);
-            let (ml, mh) = (tl - span * 0.08, th + span * 0.1);
-            if log { (ml.exp(), mh.exp()) } else { (ml, mh) }
+            auto_range(&chart.style, lo, hi, log, 0.0)
         } else {
             (if log { 1.0 } else { 0.0 }, if log { 10.0 } else { 1.0 })
         }
@@ -2205,6 +2374,7 @@ fn own_ymap(chart: &Chart, c: &super::Compare, first: usize, last: usize, rect: 
         lo,
         hi,
         log,
+        invert: false,
     }
 }
 
@@ -2326,7 +2496,6 @@ fn draw_series(p: &Painter, chart: &Chart, y: &YMap, x: &XMap, first: usize, las
     }
     let st = &chart.style;
     let bw = chart.view.bar_w;
-    let px = 1.0 / ppp;
     let up_of = |i: usize| bar_color(chart, i, &chart.bars[i]);
     // A rate published once a day has no candles (open = high = low =
     // close): it steps from one value to the next.
@@ -2403,6 +2572,7 @@ fn draw_series(p: &Painter, chart: &Chart, y: &YMap, x: &XMap, first: usize, las
                             v.y,
                             base_y,
                             if seg_up { up_f } else { down_f },
+                            ppp,
                         );
                         if cur.is_empty() || seg_up != cur_up {
                             if cur.len() >= 2 {
@@ -2439,45 +2609,28 @@ fn draw_series(p: &Painter, chart: &Chart, y: &YMap, x: &XMap, first: usize, las
         }
         SeriesKind::Columns => {
             let mut mesh = Mesh::default();
-            let w = if bw >= 3.0 {
-                (bw * 0.7).round().max(1.0)
-            } else {
-                bw.max(px)
-            };
+            let bars = paint::BarPx::new(bw, ppp, 0.7, false);
             for i in first..=last {
                 let up = if i > 0 {
                     chart.bars[i].close >= chart.bars[i - 1].close
                 } else {
                     up_of(i)
                 };
-                let cx = snap(x.x(i as f64), ppp);
-                let top = y.y(chart.bars[i].close);
+                let (left, right) = bars.span(x.x(i as f64));
+                let (top, bottom) = bars.rows(y.y(chart.bars[i].close), rect.bottom());
                 let c = c32(if up { st.up_body } else { st.down_body }).gamma_multiply(0.85);
-                rect_mesh(
-                    &mut mesh,
-                    Rect::from_min_max(pos2(cx - w / 2.0, top), pos2(cx + w / 2.0, rect.bottom())),
-                    c,
-                );
+                rect_mesh(&mut mesh, Rect::from_min_max(pos2(left, top), pos2(right, bottom)), c);
             }
             p.add(mesh);
         }
         SeriesKind::HighLow => {
             let mut mesh = Mesh::default();
-            let w = if bw >= 3.0 {
-                (bw * 0.7).round().max(1.0)
-            } else {
-                bw.max(px)
-            };
+            let bars = paint::BarPx::new(bw, ppp, 0.7, false);
             let c = c32(st.line_color);
-            for (i, bar) in chart.bars.iter().enumerate().take(last + 1).skip(first) {
-                let b = bar;
-                let cx = snap(x.x(i as f64), ppp);
-                let (yh, yl) = (y.y(b.high), y.y(b.low));
-                rect_mesh(
-                    &mut mesh,
-                    Rect::from_min_max(pos2(cx - w / 2.0, yh), pos2(cx + w / 2.0, yl.max(yh + px))),
-                    c,
-                );
+            for (i, b) in chart.bars.iter().enumerate().take(last + 1).skip(first) {
+                let (left, right) = bars.span(x.x(i as f64));
+                let (top, bottom) = bars.rows(y.y(b.high), y.y(b.low));
+                rect_mesh(&mut mesh, Rect::from_min_max(pos2(left, top), pos2(right, bottom)), c);
             }
             p.add(mesh);
             // High and low values over and under the bars, when there's room.
@@ -2487,16 +2640,22 @@ fn draw_series(p: &Painter, chart: &Chart, y: &YMap, x: &XMap, first: usize, las
                     let b = &chart.bars[i];
                     let cx = x.x(i as f64);
                     let d = chart.precision();
+                    let up = y.up();
+                    let (over, under) = if up < 0.0 {
+                        (Align2::CENTER_BOTTOM, Align2::CENTER_TOP)
+                    } else {
+                        (Align2::CENTER_TOP, Align2::CENTER_BOTTOM)
+                    };
                     p.text(
-                        pos2(cx, y.y(b.high) - 2.0),
-                        Align2::CENTER_BOTTOM,
+                        pos2(cx, y.y(b.high) + up * 2.0),
+                        over,
                         format::price(b.high, d),
                         font.clone(),
                         c,
                     );
                     p.text(
-                        pos2(cx, y.y(b.low) + 2.0),
-                        Align2::CENTER_TOP,
+                        pos2(cx, y.y(b.low) - up * 2.0),
+                        under,
                         format::price(b.low, d),
                         font.clone(),
                         c,
@@ -2595,72 +2754,62 @@ fn draw_series(p: &Painter, chart: &Chart, y: &YMap, x: &XMap, first: usize, las
             let bricks = matches!(st.kind, SeriesKind::Renko | SeriesKind::LineBreak);
             let mut bodies = Mesh::default();
             let mut wicks = Mesh::default();
-            let body_w = if bw >= 3.0 {
-                (bw * 0.8).round().max(1.0)
-            } else {
-                bw.max(1.0 / ppp)
-            };
-            let wick_w = if bw >= 3.0 { px.max(1.0) } else { px };
+            let bars = paint::BarPx::new(bw, ppp, 0.8, true);
             for i in first..=last {
                 let b = &chart.bars[i];
                 let up = bar_color(chart, i, b);
-                let cx = snap(x.x(i as f64), ppp);
+                let cx = x.x(i as f64);
                 let (yo, yc, yh, yl) = (y.y(b.open), y.y(b.close), y.y(b.high), y.y(b.low));
                 // `barcolor` from a script on the chart wins.
                 let over = bar_override(chart, i);
                 let pick = |u, d| over.unwrap_or_else(|| c32(if up { u } else { d }));
                 if st.kind == SeriesKind::Bars {
                     let c = pick(st.up_body, st.down_body);
-                    let w = wick_w.max(1.0);
+                    let (left, right) = paint::columns(cx, bars.wick, ppp);
+                    let (hi, lo) = bars.rows(yh, yl);
+                    rect_mesh(&mut wicks, Rect::from_min_max(pos2(left, hi), pos2(right, lo)), c);
+                    // Ticks reach out as far as they can without
+                    // touching the next bar.
+                    let room = ((bw * ppp).floor() as u32).saturating_sub(bars.wick + 1) / 2;
+                    let tick = bars.px(((bw * 0.4 * ppp).round() as u32).min(room).max(1));
+                    let (o0, o1) = bars.band(yo, bars.wick);
+                    let (c0, c1) = bars.band(yc, bars.wick);
+                    rect_mesh(&mut wicks, Rect::from_min_max(pos2(left - tick, o0), pos2(left, o1)), c);
                     rect_mesh(
                         &mut wicks,
-                        Rect::from_min_max(pos2(cx - w / 2.0, yh), pos2(cx + w / 2.0, yl.max(yh + px))),
-                        c,
-                    );
-                    let tick = (bw * 0.4).max(1.0);
-                    rect_mesh(
-                        &mut wicks,
-                        Rect::from_min_max(pos2(cx - tick, yo - w / 2.0), pos2(cx, yo + w / 2.0)),
-                        c,
-                    );
-                    rect_mesh(
-                        &mut wicks,
-                        Rect::from_min_max(pos2(cx, yc - w / 2.0), pos2(cx + tick, yc + w / 2.0)),
+                        Rect::from_min_max(pos2(right, c0), pos2(right + tick, c1)),
                         c,
                     );
                     continue;
                 }
-                let (top, bot) = (yo.min(yc), yo.max(yc).max(yo.min(yc) + px));
+                let (top, bot) = bars.rows(yo, yc);
                 let hollow = st.kind == SeriesKind::HollowCandles && b.close > b.open;
                 let filled = st.show_body && !hollow;
                 let bc = pick(st.up_border, st.down_border);
                 let fill = pick(st.up_body, st.down_body);
                 // A border the same colour as the fill would be invisible,
                 // unless there is no fill.
-                let bordered = (st.show_borders || hollow) && bw >= 3.0 && (!filled || bc != fill);
+                let bordered = (st.show_borders || hollow) && bars.body.is_some() && (!filled || bc != fill);
                 if st.show_wick && !bricks {
-                    let left = cx - wick_w / 2.0;
-                    let right = cx + wick_w / 2.0;
+                    let (left, right) = bars.line(cx);
+                    let (hi, lo) = bars.rows(yh, yl);
                     let color = pick(st.up_wick, st.down_wick);
                     // The wick stops at the body, as on TradingView; with
                     // nothing drawn there it runs through, high to low.
                     if filled || bordered {
-                        rect_mesh(&mut wicks, Rect::from_min_max(pos2(left, yh), pos2(right, top)), color);
-                        rect_mesh(&mut wicks, Rect::from_min_max(pos2(left, bot), pos2(right, yl)), color);
+                        rect_mesh(&mut wicks, Rect::from_min_max(pos2(left, hi), pos2(right, top)), color);
+                        rect_mesh(&mut wicks, Rect::from_min_max(pos2(left, bot), pos2(right, lo)), color);
                     } else {
-                        rect_mesh(
-                            &mut wicks,
-                            Rect::from_min_max(pos2(left, yh), pos2(right, yl.max(yh + px))),
-                            color,
-                        );
+                        rect_mesh(&mut wicks, Rect::from_min_max(pos2(left, hi), pos2(right, lo)), color);
                     }
                 }
-                let body = Rect::from_min_max(pos2(cx - body_w / 2.0, top), pos2(cx + body_w / 2.0, bot));
+                let (left, right) = bars.span(cx);
+                let body = Rect::from_min_max(pos2(left, top), pos2(right, bot));
                 if filled {
                     rect_mesh(&mut bodies, body, fill);
                 }
                 if bordered {
-                    let w = px.max(1.0);
+                    let w = bars.px(bars.wick);
                     rect_mesh(
                         &mut bodies,
                         Rect::from_min_max(body.min, pos2(body.right(), body.top() + w)),
@@ -2699,6 +2848,7 @@ fn gradient_band(
     (j0, a0, b0): (usize, f64, f64),
     (j1, a1, b1): (usize, f64, f64),
     ((top, top_c), (bottom, bottom_c)): ((f64, Color32), (f64, Color32)),
+    ppp: f32,
 ) {
     const STRIPS: usize = 8;
     let at = |v: f64| {
@@ -2714,16 +2864,50 @@ fn gradient_band(
         let (v0, v1) = (a0 + (b0 - a0) * u, a1 + (b1 - a1) * u);
         [(pos2(x0, y.y(v0)), at(v0)), (pos2(x1, y.y(v1)), at(v1))]
     };
-    let mut prev = edge(0.0);
-    for k in 1..=STRIPS {
-        let next = edge(k as f64 / STRIPS as f64);
+    let mut strips: Vec<_> = (0..=STRIPS).map(|k| edge(k as f64 / STRIPS as f64)).collect();
+    // The outer edges fade out over a pixel, as `paint::band_quad`'s do,
+    // when the band doesn't cross over itself here.
+    let (h0, h1) = (
+        strips[0][0].0.y - strips[STRIPS][0].0.y,
+        strips[0][1].0.y - strips[STRIPS][1].0.y,
+    );
+    let mut fringes = Vec::new();
+    if h0 * h1 > 0.0 && (x1 - x0).abs() > 1e-4 {
+        // Which way is out from the first edge: down when it's the lower.
+        let out = h0.signum();
+        for (k, dir) in [(0, out), (STRIPS, -out)] {
+            let e = strips[k];
+            let f = paint::feather(x1 - x0, e[1].0.y - e[0].0.y, ppp);
+            let room = |h: f32| (h.abs() / (2.0 * STRIPS as f32)).min(f);
+            let inner = [
+                (e[0].0 - vec2(0.0, dir * room(h0)), e[0].1),
+                (e[1].0 - vec2(0.0, dir * room(h1)), e[1].1),
+            ];
+            let outer = [e[0].0 + vec2(0.0, dir * f), e[1].0 + vec2(0.0, dir * f)];
+            fringes.push((inner, outer));
+            strips[k] = inner;
+        }
+    }
+    for w in strips.windows(2) {
+        let (prev, next) = (w[0], w[1]);
         let i = mesh.vertices.len() as u32;
         for (pos, c) in [prev[0], prev[1], next[1], next[0]] {
             mesh.colored_vertex(pos, c);
         }
         mesh.add_triangle(i, i + 1, i + 2);
         mesh.add_triangle(i, i + 2, i + 3);
-        prev = next;
+    }
+    let none = Color32::TRANSPARENT;
+    for (inner, outer) in fringes {
+        paint::quad(
+            mesh,
+            [
+                (inner[0].0.x, inner[0].0.y, inner[0].1),
+                (inner[1].0.x, inner[1].0.y, inner[1].1),
+                (outer[1].x, outer[1].y, none),
+                (outer[0].x, outer[0].y, none),
+            ],
+        );
     }
 }
 
@@ -2737,116 +2921,125 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+/// One of a study's fills.
 #[allow(clippy::too_many_arguments)]
-fn draw_study_fills(
+fn draw_fill(
     p: &Painter,
     s: &StudyView,
+    fi: usize,
     y: &YMap,
     x: &XMap,
     first: usize,
     last: usize,
     n: usize,
-    ppp: f32,
     rect: Rect,
 ) {
-    let meta = s.meta();
-    for (fi, f) in meta.fills.iter().enumerate() {
-        let look = &s.look.fills[fi];
-        let resolved = s.inst.fill_visible(fi);
-        if !(if f.editable { look.visible(resolved) } else { resolved }) {
-            continue;
+    let ppp = p.ctx().pixels_per_point();
+    let f = &s.meta().fills[fi];
+    let look = &s.look.fills[fi];
+    if !fill_shown(s, fi) {
+        return;
+    }
+    match f.between {
+        FillBetween::HLines(a, b) => {
+            let (ha, hb) = (&s.look.hlines[a], &s.look.hlines[b]);
+            if !(ha.visible && hb.visible) {
+                return;
+            }
+            let (ya, yb) = (y.y(ha.value), y.y(hb.value));
+            let r = Rect::from_min_max(pos2(rect.left(), ya.min(yb)), pos2(rect.right(), ya.max(yb)));
+            p.rect_filled(r, CornerRadius::ZERO, c32(look.colors[0]));
         }
-        match f.between {
-            FillBetween::HLines(a, b) => {
-                let (ha, hb) = (&s.look.hlines[a], &s.look.hlines[b]);
-                if !(ha.visible && hb.visible) {
+        FillBetween::Plots(a, b) => {
+            let pa: Vec<(usize, f64, Col)> = plot_points(s, a, first.saturating_sub(1), last + 1, n).collect();
+            let pb: std::collections::HashMap<usize, f64> = plot_points(s, b, first.saturating_sub(1), last + 1, n)
+                .map(|(j, v, _)| (j, v))
+                .collect();
+            // Bars where both plots have a value; `fillgaps` bridges the rest.
+            let both: Vec<(usize, f64, f64)> = pa
+                .iter()
+                .filter_map(|&(j, va, _)| Some((j, va, *pb.get(&j)?)))
+                .collect();
+            let off_a = s.inst.plot_offset(a);
+            let src_of = |j: usize| usize::try_from(j as i64 - off_a).ok();
+            let start = f.show_last.map_or(0, |k| n.saturating_sub(k));
+            let ends = |j: usize| {
+                let [top, bottom] = f.gradient?;
+                let src = src_of(j)?;
+                let value = |k: usize| s.inst.out.plots[k].get(src).copied().filter(|v| v.is_finite());
+                // A clear end is kept: fading to `color.new(c, 100)` is
+                // the usual gradient, and dropping it drew nothing (#63).
+                let color = |k: usize| {
+                    let raw = s.inst.out.raw[k].get(src).copied().unwrap_or(0);
+                    let c = if raw != 0 {
+                        opentern_series::Rgba(raw)
+                    } else {
+                        let colors = &s.look.plots[k].colors;
+                        let ci = s.inst.out.colors[k].get(src).copied().unwrap_or(0) as usize;
+                        *colors.get(ci).or(colors.first())?
+                    };
+                    Some(c32(c))
+                };
+                Some(((value(top)?, color(top)?), (value(bottom)?, color(bottom)?)))
+            };
+            let mut mesh = Mesh::default();
+            for w in both.windows(2) {
+                let ((j0, a0, b0), (j1, a1, b1)) = (w[0], w[1]);
+                if (j1 != j0 + 1 && !f.fill_gaps) || src_of(j1).is_none_or(|src| src < start) {
                     continue;
                 }
-                let (ya, yb) = (y.y(ha.value), y.y(hb.value));
-                let r = Rect::from_min_max(pos2(rect.left(), ya.min(yb)), pos2(rect.right(), ya.max(yb)));
-                p.rect_filled(r, CornerRadius::ZERO, c32(look.colors[0]));
-            }
-            FillBetween::Plots(a, b) => {
-                let pa: Vec<(usize, f64, Col)> = plot_points(s, a, first.saturating_sub(1), last + 1, n).collect();
-                let pb: std::collections::HashMap<usize, f64> = plot_points(s, b, first.saturating_sub(1), last + 1, n)
-                    .map(|(j, v, _)| (j, v))
-                    .collect();
-                // Bars where both plots have a value; `fillgaps` bridges the rest.
-                let both: Vec<(usize, f64, f64)> = pa
-                    .iter()
-                    .filter_map(|&(j, va, _)| Some((j, va, *pb.get(&j)?)))
-                    .collect();
-                let off_a = s.inst.plot_offset(a);
-                let src_of = |j: usize| usize::try_from(j as i64 - off_a).ok();
-                let start = f.show_last.map_or(0, |k| n.saturating_sub(k));
-                let ends = |j: usize| {
-                    let [top, bottom] = f.gradient?;
-                    let src = src_of(j)?;
-                    let value = |k: usize| s.inst.out.plots[k].get(src).copied().filter(|v| v.is_finite());
-                    let color = |k: usize| {
-                        let raw = s.inst.out.raw[k].get(src).copied().unwrap_or(0);
-                        let c = if raw != 0 {
-                            Col::Raw(raw)
-                        } else {
-                            Col::Pal(s.inst.out.colors[k].get(src).copied().unwrap_or(0))
-                        };
-                        look_color(s, k, c)
-                    };
-                    Some(((value(top)?, color(top)?), (value(bottom)?, color(bottom)?)))
-                };
-                let mut mesh = Mesh::default();
-                for w in both.windows(2) {
-                    let ((j0, a0, b0), (j1, a1, b1)) = (w[0], w[1]);
-                    if (j1 != j0 + 1 && !f.fill_gaps) || src_of(j1).is_none_or(|src| src < start) {
-                        continue;
+                if f.gradient.is_some() {
+                    if let Some(g) = ends(j0) {
+                        gradient_band(&mut mesh, x, y, (j0, a0, b0), (j1, a1, b1), g, ppp);
                     }
-                    if f.gradient.is_some() {
-                        if let Some(g) = ends(j0) {
-                            gradient_band(&mut mesh, x, y, (j0, a0, b0), (j1, a1, b1), g);
-                        }
-                        continue;
-                    }
-                    let src = src_of(j0).unwrap_or(0);
-                    let ci = s.inst.out.fills[fi].get(src).copied().unwrap_or(0) as usize;
-                    let raw = s
-                        .inst
-                        .out
-                        .fill_raw
-                        .get(fi)
-                        .and_then(|r| r.get(src))
-                        .copied()
-                        .unwrap_or(0);
-                    let col = if raw != 0 {
-                        c32(opentern_series::Rgba(raw))
-                    } else {
-                        c32(*look.colors.get(ci).unwrap_or(&look.colors[0]))
-                    };
-                    band_quad(
-                        &mut mesh,
-                        x.x(j0 as f64),
-                        y.y(a0),
-                        y.y(b0),
-                        x.x(j1 as f64),
-                        y.y(a1),
-                        y.y(b1),
-                        col,
-                    );
+                    continue;
                 }
-                p.add(mesh);
+                let src = src_of(j0).unwrap_or(0);
+                let ci = s.inst.out.fills[fi].get(src).copied().unwrap_or(0) as usize;
+                let raw = s
+                    .inst
+                    .out
+                    .fill_raw
+                    .get(fi)
+                    .and_then(|r| r.get(src))
+                    .copied()
+                    .unwrap_or(0);
+                let col = if raw != 0 {
+                    c32(opentern_series::Rgba(raw))
+                } else {
+                    c32(*look.colors.get(ci).unwrap_or(&look.colors[0]))
+                };
+                band_quad(
+                    &mut mesh,
+                    x.x(j0 as f64),
+                    y.y(a0),
+                    y.y(b0),
+                    x.x(j1 as f64),
+                    y.y(a1),
+                    y.y(b1),
+                    col,
+                    ppp,
+                );
             }
+            p.add(mesh);
         }
     }
-    for h in s.look.hlines.iter().filter(|h| h.visible) {
-        let yy = snap(y.y(h.value), ppp);
-        styled_hline(
-            p,
-            rect.left(),
-            rect.right(),
-            yy,
-            Stroke::new(h.width as f32, c32(h.color)),
-            h.style,
-        );
+}
+
+/// One of a study's horizontal lines (`hline`), when shown.
+fn draw_hline(p: &Painter, h: &super::style::HLineLook, y: &YMap, ppp: f32, rect: Rect) {
+    if !h.visible {
+        return;
     }
+    let yy = snap(y.y(h.value), ppp);
+    styled_hline(
+        p,
+        rect.left(),
+        rect.right(),
+        yy,
+        Stroke::new(h.width as f32, c32(h.color)),
+        h.style,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2863,302 +3056,364 @@ fn draw_study(
     ppp: f32,
     rect: Rect,
 ) {
-    if s.pane == pane {
-        draw_study_fills(p, s, y, x, first, last, n, ppp, rect);
-    }
-    for (pi, look) in s.look.plots.iter().enumerate() {
-        let spec = s.inst.plot_spec(pi);
-        if spec.pane(s.pane) != pane || !s.plot_shown(pi, Display::PANE) {
-            continue;
+    // As TradingView layers them: fills, plots, then hlines; or, with
+    // `explicit_plot_zorder`, in the order the script makes them. Its
+    // drawings (lines, boxes, labels, tables) go on top.
+    let own = s.pane == pane;
+    let order = pine_order(s).and_then(|o| o.layers.as_deref());
+    let layer = |l: opentern_pine::Layer| match l {
+        opentern_pine::Layer::Fill(i) if i < s.meta().fills.len() && fill_pane(s, i) == Some(pane) => {
+            draw_fill(p, s, i, y, x, first, last, n, rect)
         }
-        let color = |c: Col| match c {
-            Col::Pal(ci) => c32(*look.colors.get(ci as usize).unwrap_or(&look.colors[0])),
-            Col::Raw(r) => c32(opentern_series::Rgba(r)),
-        };
-        let style = look.style(spec);
-        let width = look.width(spec) as f32;
-        let options = spec.options.as_ref();
-        let pts: Vec<(usize, f64, Col)> = visible_plot_points(s, pi, first, last, n).collect();
-        if let Some(src) = tracked_source(s, pi, n) {
-            let ci = s
-                .inst
-                .out
-                .raw
-                .get(pi)
-                .and_then(|c| c.get(src))
-                .copied()
-                .filter(|c| *c != 0)
-                .map_or_else(|| Col::Pal(s.inst.out.colors[pi][src]), Col::Raw);
-            styled_hline(
-                p,
-                rect.left(),
-                rect.right(),
-                y.y(s.inst.out.plots[pi][src]),
-                Stroke::new(1.0, color(ci)),
-                LineStyle::Dotted,
-            );
+        opentern_pine::Layer::Plot(i) if i < s.look.plots.len() => {
+            draw_plot(p, bars, s, i, pane, y, x, first, last, n, ppp, rect)
         }
-        if options.is_some_and(|o| o.join) && matches!(style, PlotStyle::Circles | PlotStyle::Cross) {
-            for pair in pts.windows(2) {
-                let [(j0, v0, _), (j1, v1, ci)] = [pair[0], pair[1]];
-                p.line_segment(
-                    [pos2(x.x(j0 as f64), y.y(v0)), pos2(x.x(j1 as f64), y.y(v1))],
-                    Stroke::new(1.0, color(ci)),
-                );
+        opentern_pine::Layer::HLine(i) if own => {
+            if let Some(h) = s.look.hlines.get(i) {
+                draw_hline(p, h, y, ppp, rect)
             }
         }
-        match style {
-            PlotStyle::Line
-            | PlotStyle::LineBr
-            | PlotStyle::StepLine
-            | PlotStyle::StepLineDiamond
-            | PlotStyle::StepLineBr => {
-                let breaks = matches!(style, PlotStyle::LineBr | PlotStyle::StepLineBr);
-                let step = matches!(
-                    style,
-                    PlotStyle::StepLine | PlotStyle::StepLineDiamond | PlotStyle::StepLineBr
-                );
-                let linestyle = options.map_or(LineStyle::Solid, |o| o.linestyle);
-                let mut run: Vec<Pos2> = Vec::new();
-                let mut run_col = Col::Pal(0);
-                let mut prev_j: Option<usize> = None;
-                let flush = |run: &mut Vec<Pos2>, ci: Col| {
-                    plot_line(p, std::mem::take(run), Stroke::new(width, color(ci)), linestyle);
-                };
-                for (j, v, ci) in pts {
-                    let pt = pos2(x.x(j as f64), y.y(v));
-                    let gap = prev_j.is_some_and(|pj| j != pj + 1);
-                    if (gap && breaks) || (ci != run_col && !run.is_empty()) {
-                        let last_pt = run.last().copied();
-                        flush(&mut run, run_col);
-                        // Colour changes keep the line joined.
-                        if !(gap && breaks)
-                            && let Some(lp) = last_pt
-                        {
-                            run.push(lp);
-                        }
-                    }
-                    if step && let Some(lp) = run.last().copied() {
-                        run.extend(step_turn(lp, pt));
-                        if style == PlotStyle::StepLineDiamond && lp.y != pt.y {
-                            let d = width.max(2.0);
-                            p.add(egui::Shape::convex_polygon(
-                                vec![
-                                    pt - vec2(d, 0.0),
-                                    pt - vec2(0.0, d),
-                                    pt + vec2(d, 0.0),
-                                    pt + vec2(0.0, d),
-                                ],
-                                color(ci),
-                                Stroke::NONE,
-                            ));
-                        }
-                    }
-                    run.push(pt);
-                    run_col = ci;
-                    prev_j = Some(j);
-                }
-                flush(&mut run, run_col);
-            }
-            PlotStyle::Histogram | PlotStyle::Columns => {
-                let base = spec.base;
-                let yb = y.y(base).clamp(rect.top(), rect.bottom());
-                let bw = x.bar_w;
-                let w = if style == PlotStyle::Columns {
-                    if bw >= 3.0 {
-                        (bw * 0.8).round()
-                    } else {
-                        bw.max(1.0 / ppp)
-                    }
-                } else {
-                    width.max(1.0 / ppp)
-                };
-                let mut mesh = Mesh::default();
-                for (j, v, ci) in pts {
-                    let cx = snap(x.x(j as f64), ppp);
-                    let yv = y.y(v);
-                    let r = Rect::from_min_max(
-                        pos2(cx - w / 2.0, yv.min(yb)),
-                        pos2(cx + w / 2.0, yv.max(yb).max(yv.min(yb) + 1.0 / ppp)),
-                    );
-                    rect_mesh(&mut mesh, r, color(ci));
-                }
-                p.add(mesh);
-            }
-            PlotStyle::Area | PlotStyle::AreaBr => {
-                let base = y.y(spec.base).clamp(rect.top(), rect.bottom());
-                let mut mesh = Mesh::default();
-                if let Some(options) = options {
-                    let linestyle = if style == PlotStyle::Area {
-                        options.linestyle
-                    } else {
-                        LineStyle::Solid
-                    };
-                    let mut paths = Vec::new();
-                    let mut run: Vec<Pos2> = Vec::new();
-                    let mut run_color = Color32::TRANSPARENT;
-                    for pair in pts.windows(2) {
-                        let [(j0, v0, _), (j1, v1, ci)] = [pair[0], pair[1]];
-                        if style == PlotStyle::AreaBr && j1 != j0 + 1 {
-                            if !run.is_empty() {
-                                paths.push((std::mem::take(&mut run), run_color));
-                            }
-                            continue;
-                        }
-                        let line = [pos2(x.x(j0 as f64), y.y(v0)), pos2(x.x(j1 as f64), y.y(v1))];
-                        let c = color(ci);
-                        let fill = c.gamma_multiply(0.35);
-                        paint::area_under(&mut mesh, &line, base, fill, fill, rect.top());
-                        if c != run_color && !run.is_empty() {
-                            paths.push((std::mem::take(&mut run), run_color));
-                        }
-                        if run.is_empty() {
-                            run.push(line[0]);
-                        }
-                        run.push(line[1]);
-                        run_color = c;
-                    }
-                    p.add(mesh);
-                    paths.push((run, run_color));
-                    for (line, c) in paths {
-                        plot_line(p, line, Stroke::new(width, c), linestyle);
-                    }
-                } else {
-                    let line = pts
-                        .iter()
-                        .map(|(j, v, _)| pos2(x.x(*j as f64), y.y(*v)))
-                        .collect::<Vec<_>>();
-                    let c = color(pts.first().map_or(Col::Pal(0), |p| p.2));
-                    let fill = c.gamma_multiply(0.35);
-                    paint::area_under(&mut mesh, &line, base, fill, fill, rect.top());
-                    p.add(mesh);
-                    polyline(p, line, Stroke::new(width, c));
-                }
-            }
-            PlotStyle::Circles => {
-                for (j, v, ci) in pts {
-                    p.circle_filled(pos2(x.x(j as f64), y.y(v)), width.max(1.0) + 1.0, color(ci));
-                }
-            }
-            PlotStyle::Cross => {
-                for (j, v, ci) in pts {
-                    let c = pos2(x.x(j as f64), y.y(v));
-                    let r = 2.0 + width.max(1.0);
-                    let st = Stroke::new(1.5, color(ci));
-                    p.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], st);
-                    p.line_segment([c - vec2(0.0, r), c + vec2(0.0, r)], st);
-                }
-            }
-            // Drawn behind the pane and on the bars (`draw_bg`, `bar_override`).
-            PlotStyle::Hidden | PlotStyle::Background | PlotStyle::BarColor => {}
-            PlotStyle::Candle | PlotStyle::OhlcBar => {
-                let candles = style == PlotStyle::Candle;
-                let bw = x.bar_w;
-                let body_w = if bw >= 3.0 {
-                    (bw * 0.7).round().max(1.0)
-                } else {
-                    1.0 / ppp
-                };
-                let mut mesh = Mesh::default();
-                for (j, _, ci) in pts {
-                    let Some(src) = s.plot_source(pi, j, n) else { continue };
-                    let Some([o, h, l, c]) = ohlc(s, pi, src) else { continue };
-                    let (h, l) = (h.max(o).max(l).max(c), l.min(o).min(h).min(c));
-                    let col = color(ci);
-                    let wick = auxiliary(s, pi, src, 0).unwrap_or(col);
-                    let cx = snap(x.x(j as f64), ppp);
-                    let line_w = (1.0 / ppp).max(1.0);
-                    rect_mesh(
-                        &mut mesh,
-                        Rect::from_min_max(pos2(cx - line_w / 2.0, y.y(h)), pos2(cx + line_w / 2.0, y.y(l))),
-                        wick,
-                    );
-                    if candles {
-                        let (top, bottom) = (y.y(o.max(c)), y.y(o.min(c)));
-                        let body = Rect::from_min_max(
-                            pos2(cx - body_w / 2.0, top),
-                            pos2(cx + body_w / 2.0, bottom.max(top + 1.0 / ppp)),
-                        );
-                        if let Some(border) = auxiliary(s, pi, src, 1) {
-                            let stroke = (1.0 / ppp).min(body.width() / 2.0).min(body.height() / 2.0);
-                            // Draw the border around the body without covering a transparent fill.
-                            for edge in [
-                                Rect::from_min_max(body.min, pos2(body.right(), body.top() + stroke)),
-                                Rect::from_min_max(pos2(body.left(), body.bottom() - stroke), body.max),
-                                Rect::from_min_max(
-                                    pos2(body.left(), body.top() + stroke),
-                                    pos2(body.left() + stroke, body.bottom() - stroke),
-                                ),
-                                Rect::from_min_max(
-                                    pos2(body.right() - stroke, body.top() + stroke),
-                                    pos2(body.right(), body.bottom() - stroke),
-                                ),
-                            ] {
-                                rect_mesh(&mut mesh, edge, border);
-                            }
-                            rect_mesh(&mut mesh, body.shrink(stroke), col);
-                        } else {
-                            rect_mesh(&mut mesh, body, col);
-                        }
-                    } else {
-                        let tick = (body_w / 2.0).max(2.0);
-                        let (yo, yc) = (y.y(o), y.y(c));
-                        rect_mesh(
-                            &mut mesh,
-                            Rect::from_min_max(pos2(cx - tick, yo - line_w / 2.0), pos2(cx, yo + line_w / 2.0)),
-                            col,
-                        );
-                        rect_mesh(
-                            &mut mesh,
-                            Rect::from_min_max(pos2(cx, yc - line_w / 2.0), pos2(cx + tick, yc + line_w / 2.0)),
-                            col,
-                        );
-                    }
-                }
-                p.add(mesh);
-            }
-            PlotStyle::Shape => {
-                let Some(shape) = &spec.shape else { continue };
-                let arrow = options.and_then(|o| o.arrow);
-                let arrow_max = arrow.map(|arrow| {
-                    let other = if arrow.up { pi + 1 } else { pi - 1 };
-                    pts.iter()
-                        .map(|p| p.1.abs())
-                        .chain(visible_plot_points(s, other, first, last, n).map(|(_, v, _)| v.abs()))
-                        .fold(0.0, f64::max)
-                });
-                for (j, v, ci) in pts {
-                    // Away from the price, a shape marks a true (non-zero) value.
-                    if shape.location != Location::Absolute && v == 0.0 {
-                        continue;
-                    }
-                    let Some(src) = s.plot_source(pi, j, n) else { continue };
-                    let Some(b) = bars.get(src) else { continue };
-                    if let Some((arrow, max)) = arrow.zip(arrow_max) {
-                        let len = arrow_length(v, max, arrow.min, arrow.max.max(arrow.min));
-                        draw_plot_arrow(p, x.x(j as f64), b, y, len, arrow.up, color(ci));
-                    } else {
-                        draw_shape(
-                            p,
-                            shape,
-                            pos2(x.x(j as f64), 0.0),
-                            v,
-                            b,
-                            y,
-                            rect,
-                            color(ci),
-                            options.and_then(|o| o.character.as_deref()),
-                            auxiliary(s, pi, src, 0),
-                        );
-                    }
-                }
-            }
+        _ => {}
+    };
+    match order {
+        Some(layers) => layers.iter().copied().for_each(layer),
+        None => {
+            (0..s.meta().fills.len()).for_each(|i| layer(opentern_pine::Layer::Fill(i)));
+            (0..s.look.plots.len()).for_each(|i| layer(opentern_pine::Layer::Plot(i)));
+            (0..s.look.hlines.len()).for_each(|i| layer(opentern_pine::Layer::HLine(i)));
         }
     }
     if s.pane == pane
         && let Some(d) = &s.inst.drawings
     {
         super::scripted::paint(p, d, bars, x, y, rect);
+    }
+}
+
+/// The pane a fill is drawn on: its plots' (two `force_overlay` plots put
+/// it on the main chart, issue #63), or the study's for hlines. None when
+/// its plots are on different panes.
+fn fill_pane(s: &StudyView, fi: usize) -> Option<u64> {
+    match s.meta().fills[fi].between {
+        FillBetween::HLines(..) => Some(s.pane),
+        FillBetween::Plots(a, b) => {
+            let (pa, pb) = (s.inst.plot_spec(a).pane(s.pane), s.inst.plot_spec(b).pane(s.pane));
+            (pa == pb).then_some(pa)
+        }
+    }
+}
+
+/// A Pine script's layering (`behind_chart`, `explicit_plot_zorder`);
+/// None for a built-in or before its first run.
+pub(super) fn pine_order(s: &StudyView) -> Option<&opentern_pine::DrawOrder> {
+    s.inst
+        .latest_state()
+        .and_then(|a| a.downcast_ref::<opentern_pine::PineStudy>())
+        .map(|p| p.draw_order())
+}
+
+/// Whether a study's visuals on the main pane go behind the bars, as
+/// TradingView puts them unless a script sets `behind_chart = false`.
+pub(super) fn behind_bars(s: &StudyView) -> bool {
+    pine_order(s).is_none_or(|o| o.behind)
+}
+
+/// One of a study's plots, on `pane`.
+#[allow(clippy::too_many_arguments)]
+fn draw_plot(
+    p: &Painter,
+    bars: &[Bar],
+    s: &StudyView,
+    pi: usize,
+    pane: u64,
+    y: &YMap,
+    x: &XMap,
+    first: usize,
+    last: usize,
+    n: usize,
+    ppp: f32,
+    rect: Rect,
+) {
+    let look = &s.look.plots[pi];
+    let spec = s.inst.plot_spec(pi);
+    if spec.pane(s.pane) != pane || !s.plot_shown(pi, Display::PANE) {
+        return;
+    }
+    let color = |c: Col| match c {
+        Col::Pal(ci) => c32(*look.colors.get(ci as usize).unwrap_or(&look.colors[0])),
+        Col::Raw(r) => c32(opentern_series::Rgba(r)),
+    };
+    let style = look.style(spec);
+    let width = look.width(spec) as f32;
+    let options = spec.options.as_ref();
+    let pts: Vec<(usize, f64, Col)> = visible_plot_points(s, pi, first, last, n).collect();
+    if let Some(src) = tracked_source(s, pi, n) {
+        let ci = s
+            .inst
+            .out
+            .raw
+            .get(pi)
+            .and_then(|c| c.get(src))
+            .copied()
+            .filter(|c| *c != 0)
+            .map_or_else(|| Col::Pal(s.inst.out.colors[pi][src]), Col::Raw);
+        styled_hline(
+            p,
+            rect.left(),
+            rect.right(),
+            y.y(s.inst.out.plots[pi][src]),
+            Stroke::new(1.0, color(ci)),
+            LineStyle::Dotted,
+        );
+    }
+    if options.is_some_and(|o| o.join) && matches!(style, PlotStyle::Circles | PlotStyle::Cross) {
+        for pair in pts.windows(2) {
+            let [(j0, v0, _), (j1, v1, ci)] = [pair[0], pair[1]];
+            p.line_segment(
+                [pos2(x.x(j0 as f64), y.y(v0)), pos2(x.x(j1 as f64), y.y(v1))],
+                Stroke::new(1.0, color(ci)),
+            );
+        }
+    }
+    match style {
+        PlotStyle::Line
+        | PlotStyle::LineBr
+        | PlotStyle::StepLine
+        | PlotStyle::StepLineDiamond
+        | PlotStyle::StepLineBr => {
+            let breaks = matches!(style, PlotStyle::LineBr | PlotStyle::StepLineBr);
+            let step = matches!(
+                style,
+                PlotStyle::StepLine | PlotStyle::StepLineDiamond | PlotStyle::StepLineBr
+            );
+            let linestyle = options.map_or(LineStyle::Solid, |o| o.linestyle);
+            let mut run: Vec<Pos2> = Vec::new();
+            let mut run_col = Col::Pal(0);
+            let mut prev_j: Option<usize> = None;
+            let flush = |run: &mut Vec<Pos2>, ci: Col| {
+                plot_line(p, std::mem::take(run), Stroke::new(width, color(ci)), linestyle);
+            };
+            for (j, v, ci) in pts {
+                let pt = pos2(x.x(j as f64), y.y(v));
+                let gap = prev_j.is_some_and(|pj| j != pj + 1);
+                if (gap && breaks) || (ci != run_col && !run.is_empty()) {
+                    let last_pt = run.last().copied();
+                    flush(&mut run, run_col);
+                    // Colour changes keep the line joined.
+                    if !(gap && breaks)
+                        && let Some(lp) = last_pt
+                    {
+                        run.push(lp);
+                    }
+                }
+                if step && let Some(lp) = run.last().copied() {
+                    run.extend(step_turn(lp, pt));
+                    if style == PlotStyle::StepLineDiamond && lp.y != pt.y {
+                        let d = width.max(2.0);
+                        p.add(egui::Shape::convex_polygon(
+                            vec![
+                                pt - vec2(d, 0.0),
+                                pt - vec2(0.0, d),
+                                pt + vec2(d, 0.0),
+                                pt + vec2(0.0, d),
+                            ],
+                            color(ci),
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+                run.push(pt);
+                run_col = ci;
+                prev_j = Some(j);
+            }
+            flush(&mut run, run_col);
+        }
+        PlotStyle::Histogram | PlotStyle::Columns => {
+            let base = spec.base;
+            let yb = y.y(base).clamp(rect.top(), rect.bottom());
+            let bars = paint::BarPx::new(x.bar_w, ppp, 0.8, false);
+            // A histogram is a line `width` wide, in whole pixels.
+            let line = ((width * ppp).round() as u32).max(1);
+            let mut mesh = Mesh::default();
+            for (j, v, ci) in pts {
+                let cx = x.x(j as f64);
+                let (left, right) = if style == PlotStyle::Columns {
+                    bars.span(cx)
+                } else {
+                    paint::columns(cx, line, ppp)
+                };
+                let (top, bottom) = bars.rows(y.y(v), yb);
+                rect_mesh(
+                    &mut mesh,
+                    Rect::from_min_max(pos2(left, top), pos2(right, bottom)),
+                    color(ci),
+                );
+            }
+            p.add(mesh);
+        }
+        PlotStyle::Area | PlotStyle::AreaBr => {
+            let base = y.y(spec.base).clamp(rect.top(), rect.bottom());
+            let mut mesh = Mesh::default();
+            if let Some(options) = options {
+                let linestyle = if style == PlotStyle::Area {
+                    options.linestyle
+                } else {
+                    LineStyle::Solid
+                };
+                let mut paths = Vec::new();
+                let mut run: Vec<Pos2> = Vec::new();
+                let mut run_color = Color32::TRANSPARENT;
+                for pair in pts.windows(2) {
+                    let [(j0, v0, _), (j1, v1, ci)] = [pair[0], pair[1]];
+                    if style == PlotStyle::AreaBr && j1 != j0 + 1 {
+                        if !run.is_empty() {
+                            paths.push((std::mem::take(&mut run), run_color));
+                        }
+                        continue;
+                    }
+                    let line = [pos2(x.x(j0 as f64), y.y(v0)), pos2(x.x(j1 as f64), y.y(v1))];
+                    let c = color(ci);
+                    let fill = c.gamma_multiply(0.35);
+                    paint::area_under(&mut mesh, &line, base, fill, fill, rect.top());
+                    if c != run_color && !run.is_empty() {
+                        paths.push((std::mem::take(&mut run), run_color));
+                    }
+                    if run.is_empty() {
+                        run.push(line[0]);
+                    }
+                    run.push(line[1]);
+                    run_color = c;
+                }
+                p.add(mesh);
+                paths.push((run, run_color));
+                for (line, c) in paths {
+                    plot_line(p, line, Stroke::new(width, c), linestyle);
+                }
+            } else {
+                let line = pts
+                    .iter()
+                    .map(|(j, v, _)| pos2(x.x(*j as f64), y.y(*v)))
+                    .collect::<Vec<_>>();
+                let c = color(pts.first().map_or(Col::Pal(0), |p| p.2));
+                let fill = c.gamma_multiply(0.35);
+                paint::area_under(&mut mesh, &line, base, fill, fill, rect.top());
+                p.add(mesh);
+                polyline(p, line, Stroke::new(width, c));
+            }
+        }
+        PlotStyle::Circles => {
+            for (j, v, ci) in pts {
+                p.circle_filled(pos2(x.x(j as f64), y.y(v)), width.max(1.0) + 1.0, color(ci));
+            }
+        }
+        PlotStyle::Cross => {
+            for (j, v, ci) in pts {
+                let c = pos2(x.x(j as f64), y.y(v));
+                let r = 2.0 + width.max(1.0);
+                let st = Stroke::new(1.5, color(ci));
+                p.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], st);
+                p.line_segment([c - vec2(0.0, r), c + vec2(0.0, r)], st);
+            }
+        }
+        // Drawn behind the pane and on the bars (`draw_bg`, `bar_override`).
+        PlotStyle::Hidden | PlotStyle::Background | PlotStyle::BarColor => {}
+        PlotStyle::Candle | PlotStyle::OhlcBar => {
+            let candles = style == PlotStyle::Candle;
+            let bars = paint::BarPx::new(x.bar_w, ppp, 0.7, true);
+            let mut mesh = Mesh::default();
+            for (j, _, ci) in pts {
+                let Some(src) = s.plot_source(pi, j, n) else { continue };
+                let Some([o, h, l, c]) = ohlc(s, pi, src) else { continue };
+                let (h, l) = (h.max(o).max(l).max(c), l.min(o).min(h).min(c));
+                let col = color(ci);
+                let wick = auxiliary(s, pi, src, 0).unwrap_or(col);
+                let cx = x.x(j as f64);
+                let (left, right) = paint::columns(cx, bars.wick, ppp);
+                let (hi, lo) = bars.rows(y.y(h), y.y(l));
+                rect_mesh(&mut mesh, Rect::from_min_max(pos2(left, hi), pos2(right, lo)), wick);
+                if candles {
+                    let (top, bottom) = bars.rows(y.y(o), y.y(c));
+                    let (bl, br) = match bars.body {
+                        Some(_) => bars.span(cx),
+                        None => (left, right),
+                    };
+                    let body = Rect::from_min_max(pos2(bl, top), pos2(br, bottom));
+                    if let Some(border) = auxiliary(s, pi, src, 1) {
+                        let stroke = (1.0 / ppp).min(body.width() / 2.0).min(body.height() / 2.0);
+                        // Draw the border around the body without covering a transparent fill.
+                        for edge in [
+                            Rect::from_min_max(body.min, pos2(body.right(), body.top() + stroke)),
+                            Rect::from_min_max(pos2(body.left(), body.bottom() - stroke), body.max),
+                            Rect::from_min_max(
+                                pos2(body.left(), body.top() + stroke),
+                                pos2(body.left() + stroke, body.bottom() - stroke),
+                            ),
+                            Rect::from_min_max(
+                                pos2(body.right() - stroke, body.top() + stroke),
+                                pos2(body.right(), body.bottom() - stroke),
+                            ),
+                        ] {
+                            rect_mesh(&mut mesh, edge, border);
+                        }
+                        rect_mesh(&mut mesh, body.shrink(stroke), col);
+                    } else {
+                        rect_mesh(&mut mesh, body, col);
+                    }
+                } else {
+                    let half = bars.body.map_or(0, |b| b.saturating_sub(bars.wick) / 2);
+                    let tick = bars.px(half.max((2.0 * ppp).round() as u32));
+                    let (o0, o1) = bars.band(y.y(o), bars.wick);
+                    let (c0, c1) = bars.band(y.y(c), bars.wick);
+                    rect_mesh(
+                        &mut mesh,
+                        Rect::from_min_max(pos2(left - tick, o0), pos2(left, o1)),
+                        col,
+                    );
+                    rect_mesh(
+                        &mut mesh,
+                        Rect::from_min_max(pos2(right, c0), pos2(right + tick, c1)),
+                        col,
+                    );
+                }
+            }
+            p.add(mesh);
+        }
+        PlotStyle::Shape => {
+            let Some(shape) = &spec.shape else { return };
+            let arrow = options.and_then(|o| o.arrow);
+            let arrow_max = arrow.map(|arrow| {
+                let other = if arrow.up { pi + 1 } else { pi - 1 };
+                pts.iter()
+                    .map(|p| p.1.abs())
+                    .chain(visible_plot_points(s, other, first, last, n).map(|(_, v, _)| v.abs()))
+                    .fold(0.0, f64::max)
+            });
+            for (j, v, ci) in pts {
+                // Away from the price, a shape marks a true (non-zero) value.
+                if shape.location != Location::Absolute && v == 0.0 {
+                    continue;
+                }
+                let Some(src) = s.plot_source(pi, j, n) else { continue };
+                let Some(b) = bars.get(src) else { continue };
+                if let Some((arrow, max)) = arrow.zip(arrow_max) {
+                    let len = arrow_length(v, max, arrow.min, arrow.max.max(arrow.min));
+                    draw_plot_arrow(p, x.x(j as f64), b, y, len, arrow.up, color(ci));
+                } else {
+                    draw_shape(
+                        p,
+                        shape,
+                        pos2(x.x(j as f64), 0.0),
+                        v,
+                        b,
+                        y,
+                        rect,
+                        color(ci),
+                        options.and_then(|o| o.character.as_deref()),
+                        auxiliary(s, pi, src, 0),
+                    );
+                }
+            }
+        }
     }
 }
 /// A strategy's trades: dashed links from entry to exit, an arrow at each
@@ -3176,7 +3431,7 @@ fn draw_trades(
 ) {
     const BUY: Color32 = Color32::from_rgb(0x29, 0x62, 0xFF);
     const SELL: Color32 = Color32::from_rgb(0xF2, 0x36, 0x45);
-    for &(a, pa, b, pb, won) in &m.links {
+    for &(a, pa, b, pb, won) in m.links.iter().filter(|_| m.style.links) {
         if b < first || a > last {
             continue;
         }
@@ -3191,7 +3446,7 @@ fn draw_trades(
     if m.style.trades {
         draw_execution_marks(p, m, bars, y, x, first, last, rect);
     }
-    if let Some((avg, long)) = m.position {
+    if let Some((avg, long)) = m.position.filter(|_| m.style.average) {
         let yy = y.y(avg);
         let c = if long { BUY } else { SELL };
         p.extend(egui::Shape::dashed_line(
@@ -3233,18 +3488,22 @@ fn draw_execution_marks(
             SHORT
         };
         let side = if buy { 1.0 } else { -1.0 };
+        // Down the screen from a buy's low, up from a sell's high (the
+        // other way on an inverted scale).
+        let away = -side * y.up();
         let cx = x.x(f.bar as f64);
         let price_y = y.y(f.price);
-        let candle_edge = if buy {
-            y.y(bar.low).max(price_y)
+        let edge = y.y(if buy { bar.low } else { bar.high });
+        let candle_edge = if away > 0.0 {
+            edge.max(price_y)
         } else {
-            y.y(bar.high).min(price_y)
+            edge.min(price_y)
         };
         let offset = stack.entry((f.bar, buy)).or_default();
         let gap = if f.exit { 7.0 } else { 4.0 };
-        let tip = candle_edge + side * (gap + *offset);
-        let shoulder = tip + side * 5.0;
-        let tail = tip + side * ARROW_HEIGHT;
+        let tip = candle_edge + away * (gap + *offset);
+        let shoulder = tip + away * 5.0;
+        let tail = tip + away * ARROW_HEIGHT;
         p.line_segment([pos2(cx, shoulder), pos2(cx, tail)], Stroke::new(3.0, color));
         p.add(egui::Shape::convex_polygon(
             vec![pos2(cx, tip), pos2(cx - 5.0, shoulder), pos2(cx + 5.0, shoulder)],
@@ -3252,7 +3511,7 @@ fn draw_execution_marks(
             Stroke::NONE,
         ));
         if f.exit {
-            let crossbar = tip - side * 3.0;
+            let crossbar = tip - away * 3.0;
             p.line_segment(
                 [pos2(cx - 5.5, crossbar), pos2(cx + 5.5, crossbar)],
                 Stroke::new(1.5, color),
@@ -3272,7 +3531,7 @@ fn draw_execution_marks(
 
         let mut end = tail;
         if room && (m.style.signal_labels || m.style.quantity) {
-            end += side * 4.0;
+            end += away * 4.0;
             let signal = m.style.signal_labels.then(|| f.signal().to_owned());
             let quantity = m.style.quantity.then(|| {
                 let sign = if f.qty > 0.0 { '+' } else { '-' };
@@ -3282,12 +3541,12 @@ fn draw_execution_marks(
                 // In the arrow's colour, as on TradingView.
                 let galley = p.layout_no_wrap(text, font.clone(), color);
                 let size = galley.size();
-                let top = if buy { end } else { end - size.y };
+                let top = if away > 0.0 { end } else { end - size.y };
                 let bounds = Rect::from_min_size(pos2(cx - size.x / 2.0, top), size);
                 if bounds.intersects(rect) {
                     p.galley(bounds.min, galley, color);
                 }
-                end += side * size.y;
+                end += away * size.y;
             }
         }
         // Stacking offsets include the arrow even when both text rows are hidden.
@@ -3529,7 +3788,7 @@ fn draw_target_band(p: &Painter, chart: &Chart, y: &YMap, x: &XMap, first: usize
             k += 1;
             b = band[k].0;
         }
-        let (top, bottom) = (y.y(hi), y.y(lo));
+        let (top, bottom) = y.span(hi, lo);
         let r = Rect::from_x_y_ranges(
             x.x(a as f64) - half..=x.x(b as f64) + half,
             top.min(bottom - 1.0)..=bottom,
@@ -3632,7 +3891,7 @@ fn arrow_length(value: f64, largest: f64, min: f32, max: f32) -> f32 {
 }
 
 fn draw_plot_arrow(p: &Painter, x: f32, bar: &Bar, y: &YMap, len: f32, up: bool, color: Color32) {
-    let (price, dir) = if up { (bar.low, 1.0) } else { (bar.high, -1.0) };
+    let (price, dir) = if up { (bar.low, -y.up()) } else { (bar.high, y.up()) };
     let tip = pos2(x, y.y(price) + 4.0 * dir);
     let head = len.min(7.0);
     let base = tip + vec2(0.0, head * dir);
@@ -3661,8 +3920,8 @@ fn draw_shape(
     let sz = spec.size;
     let gap = 4.0;
     let (cy, below) = match spec.location {
-        Location::AboveBar => (y.y(b.high) - gap - sz / 2.0, false),
-        Location::BelowBar => (y.y(b.low) + gap + sz / 2.0, true),
+        Location::AboveBar => (y.y(b.high) + y.up() * (gap + sz / 2.0), y.invert),
+        Location::BelowBar => (y.y(b.low) - y.up() * (gap + sz / 2.0), !y.invert),
         Location::Top => (rect.top() + gap + sz / 2.0, false),
         Location::Bottom => (rect.bottom() - gap - sz / 2.0, true),
         Location::Absolute => (y.y(v), false),
@@ -3771,6 +4030,162 @@ const LEGEND_BUTTONS: f32 = 5.0 * (LEGEND_BTN + 2.0);
 const LEGEND_BTN: f32 = 24.0;
 const STUDY_ROW: f32 = 24.0;
 
+/// With the symbol's logo at the legend's left, the rows under it start
+/// this far in, so their first letters sit under the logo's middle rather
+/// than its edge. A compare row's smaller logo shares that middle.
+const LOGO_TEXT_INSET: f32 = 4.0;
+
+/// A row of the title block under the symbol's own row.
+const LEGEND_SUB_ROW: f32 = 18.0;
+/// Between cells on a row, and between the title block's two columns.
+const CELL_GAP: f32 = 8.0;
+const COLUMN_GAP: f32 = 14.0;
+
+/// One cell of the legend's title block: a label and its value (or a lone
+/// value), laid out, painted `gap` apart.
+struct LegendCell {
+    parts: Vec<std::sync::Arc<egui::Galley>>,
+    gap: f32,
+}
+
+impl LegendCell {
+    fn width(&self) -> f32 {
+        self.parts.iter().map(|g| g.size().x).sum::<f32>() + self.gap * self.parts.len().saturating_sub(1) as f32
+    }
+
+    fn paint(self, painter: &egui::Painter, at: Pos2) -> Rect {
+        let mut r = Rect::from_min_size(at, vec2(0.0, 0.0));
+        let mut x = at.x;
+        for g in self.parts {
+            let size = g.size();
+            painter.galley(pos2(x, at.y), g, Color32::PLACEHOLDER);
+            r = r.union(Rect::from_min_size(pos2(x, at.y), size));
+            x += size.x + self.gap;
+        }
+        r
+    }
+}
+
+/// A row of an indicator's values under its name.
+const STUDY_SUB_ROW: f32 = 20.0;
+
+/// Where an indicator's values go, as (row, x) per value; row 0 is its
+/// name's. Beside the name (from `beside`) while they all fit; else on
+/// rows under it from `indent`, as many to a row as fit, so they keep
+/// together rather than run off the pane. With no name shown they start
+/// on its row.
+fn study_values(widths: &[f32], beside: f32, indent: f32, right: f32) -> Vec<(usize, f32)> {
+    let (mut row, mut x) = if beside + cells_span(widths) <= right || beside <= indent {
+        (0, beside)
+    } else {
+        (1, indent)
+    };
+    let mut first = true;
+    let mut out = Vec::with_capacity(widths.len());
+    for &w in widths {
+        if !first && x + w > right {
+            row += 1;
+            x = indent;
+        }
+        out.push((row, x));
+        x += w + CELL_GAP;
+        first = false;
+    }
+    out
+}
+
+/// The width of cells side by side.
+fn cells_span(cells: &[f32]) -> f32 {
+    cells.iter().sum::<f32>() + CELL_GAP * cells.len().saturating_sub(1) as f32
+}
+
+/// Where the cells after the symbol's title go, as (row, x) per cell;
+/// row 0 is the title's own. `groups` hold cell widths: funding first when
+/// shown, then from `first_value` the bar's values (O H L C, then change
+/// and volume), which move as one. The narrower the pane, the further it
+/// goes, one step at a time:
+/// 1. on the title's row, after `inline_x`, in order while they fit (the
+///    values only all together);
+/// 2. under the title from `indent`, whole groups to a row, as many as fit;
+/// 3. two aligned columns: a group's cells in pairs (O H, L C, change and
+///    volume), a lone cell on its own row;
+/// 4. one cell to a row.
+///
+/// A row never splits a cell, and the values never scatter one by one.
+fn title_block(
+    groups: &[Vec<f32>],
+    first_value: usize,
+    inline_x: f32,
+    indent: f32,
+    right: f32,
+) -> Vec<Vec<(usize, f32)>> {
+    let mut out: Vec<Vec<(usize, f32)>> = groups.iter().map(|g| Vec::with_capacity(g.len())).collect();
+    let mut x = inline_x;
+    let mut k = 0;
+    while k < groups.len() {
+        let upto = if k >= first_value { groups.len() } else { k + 1 };
+        let cells: Vec<f32> = groups[k..upto].iter().flatten().copied().collect();
+        if x + cells_span(&cells) > right {
+            break;
+        }
+        for (g, group) in groups.iter().enumerate().take(upto).skip(k) {
+            for &w in group {
+                out[g].push((0, x));
+                x += w + CELL_GAP;
+            }
+        }
+        k = upto;
+    }
+    let rest = k..groups.len();
+    if rest.is_empty() {
+        return out;
+    }
+    // 2. Whole groups under the title.
+    if groups[rest.clone()].iter().all(|g| indent + cells_span(g) <= right) {
+        let (mut row, mut x) = (1, indent);
+        for g in rest {
+            if x > indent && x + cells_span(&groups[g]) > right {
+                row += 1;
+                x = indent;
+            }
+            for &w in &groups[g] {
+                out[g].push((row, x));
+                x += w + CELL_GAP;
+            }
+        }
+        return out;
+    }
+    // 3. Two columns, shared by every group so they line up.
+    let paired = |g: &Vec<f32>| g.len() > 1;
+    let first_col = groups[rest.clone()]
+        .iter()
+        .filter(|g| paired(g))
+        .flat_map(|g| g.iter().step_by(2))
+        .fold(0.0f32, |a, &w| a.max(w));
+    let second_x = indent + first_col + COLUMN_GAP;
+    let fits = groups[rest.clone()]
+        .iter()
+        .filter(|g| paired(g))
+        .flat_map(|g| g.iter().skip(1).step_by(2))
+        .all(|&w| second_x + w <= right);
+    let mut row = 0;
+    for g in rest {
+        for (j, _) in groups[g].iter().enumerate() {
+            if fits && paired(&groups[g]) {
+                if j % 2 == 0 {
+                    row += 1;
+                }
+                out[g].push((row, if j % 2 == 0 { indent } else { second_x }));
+            } else {
+                // 4. One to a row.
+                row += 1;
+                out[g].push((row, indent));
+            }
+        }
+    }
+    out
+}
+
 /// A pane (not the main one) whose indicators are all hidden.
 fn pane_folded(chart: &Chart, pane: u64) -> bool {
     let mut studies = chart.studies.iter().filter(|s| s.pane == pane).peekable();
@@ -3831,21 +4246,31 @@ fn legend(
         let painter = painter.with_clip_rect(g.rect.intersect(plot));
         let pane_id = chart.panes[k].id;
         let mut pos = g.rect.left_top() + vec2(10.0, 8.0);
+        // Rows' text starts under the logo's middle (`LOGO_TEXT_INSET`);
+        // their backing and hover keep the legend's left edge.
+        let inset = if logos.is_some() { LOGO_TEXT_INSET } else { 0.0 };
         if k == 0 && st.show_title {
-            let title = format!(
+            let slot = painter.add(egui::Shape::Noop);
+            let tpos = match logos {
+                Some(_) => pos + vec2(24.0, 0.0),
+                None => pos,
+            };
+            // On a pane too narrow for the whole title, the exchange goes.
+            let full = format!(
                 "{} · {} · {}",
                 chart.symbol.ticker(),
                 chart.tf.label(),
                 chart.symbol.exchange()
             );
-            let slot = painter.add(egui::Shape::Noop);
-            let tpos = match logos {
-                Some(l) => {
-                    l.paint(&painter, t, &chart.symbol, pos + vec2(9.0, 8.5), 9.0);
-                    pos + vec2(24.0, 0.0)
-                }
-                None => pos,
+            let room = g.rect.right() - 6.0 - tpos.x;
+            let title = if painter.layout_no_wrap(full.clone(), bold.clone(), pal.text).size().x + 24.0 > room {
+                format!("{} · {}", chart.symbol.ticker(), chart.tf.label())
+            } else {
+                full
             };
+            if let Some(l) = logos {
+                l.paint(&painter, t, &chart.symbol, pos + vec2(9.0, 8.5), 9.0);
+            }
             let r = painter.text(tpos, Align2::LEFT_TOP, &title, bold.clone(), pal.text);
             let mut xx = r.right() + 10.0;
             // Market open or closed (not for crypto, which never closes,
@@ -3922,60 +4347,51 @@ fn legend(
                     .on_hover_text(tip);
                 xx = r.right() + 8.0;
             }
-            // A perpetual's funding: the rate, and how long until it's paid.
+            // After the title: a perpetual's funding, then the bar's values.
+            // Each is a group of cells (a label and its value); the values'
+            // groups are O H L C, then the change and volume. They sit on the
+            // title's row while there's room, else under the title, from the
+            // legend's left edge like the rows below (`title_block`).
+            let mut groups: Vec<Vec<LegendCell>> = Vec::new();
+            let mut funding_tip = false;
             if let Some((rate, next)) = chart.funding_now() {
                 let left = ((next - jiff::Timestamp::now().as_millisecond()) / 60_000).max(0);
-                let col = if rate >= 0.0 { t.pos } else { t.neg };
+                let col = if rate >= 0.0 { t.up() } else { t.down() };
                 let f = theme::regular(12.0);
-                let a = painter.text(
-                    pos2(xx, pos.y + 1.0),
-                    Align2::LEFT_TOP,
-                    tr("Funding"),
-                    f.clone(),
-                    pal.text2,
-                );
-                let b = painter.text(
-                    pos2(a.right() + 4.0, pos.y + 1.0),
-                    Align2::LEFT_TOP,
-                    format!("{:+.4}%", rate * 100.0),
-                    f.clone(),
-                    col,
-                );
-                let c = painter.text(
-                    pos2(b.right() + 4.0, pos.y + 1.0),
-                    Align2::LEFT_TOP,
-                    format!("{}h {:02}m", left / 60, left % 60),
-                    f,
-                    pal.text2,
-                );
-                ui.interact(a.union(c), ui.id().with("funding"), Sense::hover())
-                    .on_hover_text(tr(
-                        "Paid between longs and shorts at the countdown's end. Positive: longs pay shorts.",
-                    ));
-                xx = c.right() + 10.0;
+                let lay = |s: String, c: Color32| painter.layout_no_wrap(s, f.clone(), c);
+                groups.push(vec![LegendCell {
+                    parts: vec![
+                        lay(tr("Funding").to_string(), pal.text2),
+                        lay(format!("{:+.4}%", rate * 100.0), col),
+                        lay(format!("{}h {:02}m", left / 60, left % 60), pal.text2),
+                    ],
+                    gap: 4.0,
+                }]);
+                funding_tip = true;
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(20));
             }
+            let first_value = groups.len();
             if let (true, Some(i)) = (st.show_ohlc, idx) {
                 let b = chart.bars[i];
                 let up = bar_color(chart, i, &b);
                 let vc = c32(if up { st.up_body } else { st.down_body });
-                // A rate's open, high and low are its close: one value.
-                let values: &[(&str, f64)] = if daily_only {
-                    &[("C", b.close)]
-                } else {
-                    &[("O", b.open), ("H", b.high), ("L", b.low), ("C", b.close)]
+                let lay = |s: String, c: Color32| painter.layout_no_wrap(s, font.clone(), c);
+                let pair = |l: &str, v: f64| LegendCell {
+                    parts: vec![lay(l.to_string(), pal.text2), lay(format::price(v, prec), vc)],
+                    gap: 3.0,
                 };
-                for &(l, v) in values {
-                    let r1 = painter.text(pos2(xx, pos.y + 1.0), Align2::LEFT_TOP, l, font.clone(), pal.text2);
-                    let r2 = painter.text(
-                        pos2(r1.right() + 3.0, pos.y + 1.0),
-                        Align2::LEFT_TOP,
-                        format::price(v, prec),
-                        font.clone(),
-                        vc,
-                    );
-                    xx = r2.right() + 8.0;
-                }
+                // A rate's open, high and low are its close: one value.
+                groups.push(if daily_only {
+                    vec![pair(trc("ohlc", "C"), b.close)]
+                } else {
+                    vec![
+                        pair(trc("ohlc", "O"), b.open),
+                        pair(trc("ohlc", "H"), b.high),
+                        pair(trc("ohlc", "L"), b.low),
+                        pair(trc("ohlc", "C"), b.close),
+                    ]
+                });
+                let mut more = Vec::new();
                 if st.show_bar_change {
                     let prev = if i > 0 { chart.bars[i - 1].close } else { b.open };
                     let ch = b.close - prev;
@@ -3986,22 +4402,52 @@ fn legend(
                     } else {
                         format!("{sign}{} ({})", format::price(ch, prec), format::signed_pct(pct))
                     };
-                    let r = painter.text(pos2(xx, pos.y + 1.0), Align2::LEFT_TOP, text, font.clone(), vc);
-                    xx = r.right() + 8.0;
+                    more.push(LegendCell {
+                        parts: vec![lay(text, vc)],
+                        gap: 0.0,
+                    });
                 }
                 if st.show_volume {
-                    let r = painter.text(
-                        pos2(xx, pos.y + 1.0),
-                        Align2::LEFT_TOP,
-                        trf!("Vol {}", format::compact_for(b.volume, &chart.symbol)),
-                        font.clone(),
-                        pal.text2,
-                    );
-                    xx = r.right() + 8.0;
+                    let text = trf!("Vol {}", format::compact_for(b.volume, &chart.symbol));
+                    more.push(LegendCell {
+                        parts: vec![lay(text, pal.text2)],
+                        gap: 0.0,
+                    });
+                }
+                if !more.is_empty() {
+                    groups.push(more);
                 }
             }
-            legend_backing(&painter, slot, pos, xx - 8.0, LEGEND_ROW + 2.0, pal, t, false);
-            pos.y += LEGEND_ROW + 2.0;
+            let widths: Vec<Vec<f32>> = groups
+                .iter()
+                .map(|g| g.iter().map(LegendCell::width).collect())
+                .collect();
+            let places = title_block(&widths, first_value, xx, pos.x + inset, g.rect.right() - 6.0);
+            let row_y = |row: usize| {
+                if row == 0 {
+                    pos.y
+                } else {
+                    pos.y + LEGEND_ROW + 2.0 + (row - 1) as f32 * LEGEND_SUB_ROW
+                }
+            };
+            let mut right = xx - 10.0;
+            let mut rows = 0;
+            for (k, (group, at)) in groups.into_iter().zip(places).enumerate() {
+                for (cell, (row, x)) in group.into_iter().zip(at) {
+                    let r = cell.paint(&painter, pos2(x, row_y(row) + 1.0));
+                    right = right.max(r.right());
+                    rows = rows.max(row);
+                    if funding_tip && k == 0 {
+                        ui.interact(r, ui.id().with("funding"), Sense::hover())
+                            .on_hover_text(tr(
+                                "Paid between longs and shorts at the countdown's end. Positive: longs pay shorts.",
+                            ));
+                    }
+                }
+            }
+            let height = LEGEND_ROW + 2.0 + rows as f32 * LEGEND_SUB_ROW;
+            legend_backing(&painter, slot, pos, right, height, pal, t, false);
+            pos.y += height;
             let note = match &chart.status {
                 Status::Offline(m) => Some(m.clone()),
                 Status::Error(m) if n > 0 => Some(m.clone()),
@@ -4022,7 +4468,7 @@ fn legend(
                     ph::WARNING_CIRCLE
                 };
                 painter.text(
-                    pos,
+                    pos + vec2(inset, 0.0),
                     Align2::LEFT_TOP,
                     format!("{icon}  {}", trm(&m)),
                     theme::regular(12.0),
@@ -4032,7 +4478,7 @@ fn legend(
             }
             if let Some(m) = chart.data_gap(jiff::Timestamp::now().as_millisecond()) {
                 painter.text(
-                    pos,
+                    pos + vec2(inset, 0.0),
                     Align2::LEFT_TOP,
                     format!("{}  {}", ph::INFO, trm(&m)),
                     theme::regular(12.0),
@@ -4053,8 +4499,8 @@ fn legend(
                 let slot = painter.add(egui::Shape::Noop);
                 let tpos = match logos {
                     Some(l) => {
-                        l.paint(&painter, t, &c.symbol, pos + vec2(7.0, 8.0), 7.0);
-                        pos + vec2(19.0, 0.0)
+                        l.paint(&painter, t, &c.symbol, pos + vec2(9.0, 8.0), 7.0);
+                        pos + vec2(21.0, 0.0)
                     }
                     None => pos,
                 };
@@ -4144,7 +4590,7 @@ fn legend(
         for (j, &uid) in uids.iter().enumerate() {
             let left = uids.len() - j;
             if left > 1 && pos.y + STUDY_ROW * left as f32 > bottom && pos.y + STUDY_ROW * 2.0 > bottom {
-                more_row(ui, &painter, chart, &uids[j..], pos, pal, t, actions);
+                more_row(ui, &painter, chart, &uids[j..], pos, inset, pal, t, actions);
                 pos.y += STUDY_ROW;
                 break;
             }
@@ -4155,7 +4601,8 @@ fn legend(
             let dim = if s.visible { 1.0 } else { 0.45 };
             // A long title (a strategy with many inputs) is cut short so its
             // buttons always fit inside the pane.
-            let max_title = (g.rect.right() - pos.x - LEGEND_BUTTONS - 16.0).max(60.0);
+            let tp = pos + vec2(inset, 0.0);
+            let max_title = (g.rect.right() - tp.x - LEGEND_BUTTONS - 16.0).max(60.0);
             let galley = st.show_study_titles.then(|| {
                 let mut job = egui::text::LayoutJob::single_section(
                     title.clone(),
@@ -4166,18 +4613,50 @@ fn legend(
             });
             let cut = galley.as_ref().is_some_and(|g| g.elided);
             let title_w = galley.as_ref().map_or(0.0, |g| g.size().x);
-            // Hover covers the title and its buttons, however wide.
-            let row_w = (g.rect.width() * 0.75).max(title_w + 12.0 + LEGEND_BUTTONS);
-            let row_rect = Rect::from_min_size(pos - vec2(4.0, 2.0), vec2(row_w, STUDY_ROW));
+            let mut values = Vec::new();
+            if st.show_study_values
+                && s.visible
+                && let Some(i) = idx
+            {
+                for (pi, look) in s.look.plots.iter().enumerate() {
+                    let spec = s.inst.plot_spec(pi);
+                    if spec.style.colors_only() || !s.plot_shown(pi, Display::STATUS_LINE) || !s.shown(chart.tf) {
+                        continue;
+                    }
+                    let fmt = value_format(chart, spec.format(s.meta().format));
+                    let (v, ci) = s
+                        .plot_source(pi, i, n)
+                        .and_then(|src| s.inst.out.plots[pi].get(src).map(|v| (*v, s.inst.out.colors[pi][src])))
+                        .unwrap_or((f64::NAN, 0));
+                    let col = c32(*look.colors.get(ci as usize).unwrap_or(&look.colors[0])).to_opaque();
+                    let text = if v.is_finite() { fmt(v) } else { "—".into() };
+                    values.push(painter.layout_no_wrap(text, sfont.clone(), col));
+                }
+            }
+            // Beside the title (buttons or not, so pointing at a row never
+            // moves its values) while they all fit, else on rows of their
+            // own under it, lined up with it.
+            let beside = if st.show_study_titles {
+                tp.x + title_w + 8.0
+            } else {
+                tp.x
+            };
+            let widths: Vec<f32> = values.iter().map(|g| g.size().x).collect();
+            let places = study_values(&widths, beside, tp.x, g.rect.right() - 6.0);
+            let last_row = places.iter().map(|p| p.0).max().unwrap_or(0);
+            let height = STUDY_ROW + last_row as f32 * STUDY_SUB_ROW;
+            // Hover covers the title, its buttons and its values, however wide.
+            let row_w = (g.rect.width() * 0.75).max(inset + title_w + 12.0 + LEGEND_BUTTONS);
+            let row_rect = Rect::from_min_size(pos - vec2(4.0, 2.0), vec2(row_w, height));
             let hovered = ui.rect_contains_pointer(row_rect);
             let slot = painter.add(egui::Shape::Noop);
             let title_rect = match galley {
                 Some(gal) => {
-                    let r = Rect::from_min_size(pos, gal.size());
-                    painter.galley(pos, gal, pal.text);
+                    let r = Rect::from_min_size(tp, gal.size());
+                    painter.galley(tp, gal, pal.text);
                     r
                 }
-                None => Rect::from_min_size(pos, vec2(0.0, 14.0)),
+                None => Rect::from_min_size(tp, vec2(0.0, 14.0)),
             };
             let mut xx = title_rect.right() + 8.0;
             // Buttons sit right after the title while hovered.
@@ -4220,29 +4699,26 @@ fn legend(
                     actions.push(Action::StudyMenu(uid, pos2(xx, pos.y + STUDY_ROW)));
                 }
             }
-            let Some(s) = chart.studies.iter().find(|s| s.uid == uid) else {
-                continue;
-            };
-            if st.show_study_values
-                && s.visible
-                && let Some(i) = idx
-            {
-                for (pi, look) in s.look.plots.iter().enumerate() {
-                    let spec = s.inst.plot_spec(pi);
-                    if spec.style.colors_only() || !s.plot_shown(pi, Display::STATUS_LINE) || !s.shown(chart.tf) {
-                        continue;
+            let row_y = |row: usize| {
+                pos.y
+                    + if row == 0 {
+                        0.0
+                    } else {
+                        STUDY_ROW + (row - 1) as f32 * STUDY_SUB_ROW
                     }
-                    let fmt = value_format(chart, spec.format(s.meta().format));
-                    let (v, ci) = s
-                        .plot_source(pi, i, n)
-                        .and_then(|src| s.inst.out.plots[pi].get(src).map(|v| (*v, s.inst.out.colors[pi][src])))
-                        .unwrap_or((f64::NAN, 0));
-                    let col = c32(*look.colors.get(ci as usize).unwrap_or(&look.colors[0])).to_opaque();
-                    let text = if v.is_finite() { fmt(v) } else { "—".into() };
-                    let r = painter.text(pos2(xx, pos.y), Align2::LEFT_TOP, text, sfont.clone(), col);
-                    xx = r.right() + 8.0;
-                }
+            };
+            let mut right = xx - 8.0;
+            // Beside the title they follow its buttons while those show.
+            let shift = xx - beside;
+            for (gal, (row, x)) in values.into_iter().zip(places) {
+                let x = if row == 0 { x + shift } else { x };
+                let w = gal.size().x;
+                painter.galley(pos2(x, row_y(row)), gal, Color32::PLACEHOLDER);
+                right = right.max(x + w);
+                xx = x + w + 8.0;
             }
+            // A spinner or an error follows the last value.
+            let y = row_y(last_row);
             // A script working through its history (off the UI thread),
             // once it takes long enough to notice.
             const SPIN_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
@@ -4251,25 +4727,26 @@ fn legend(
                 _ => {}
             }
             if chart.computing_for(uid).is_some_and(|t| t >= SPIN_AFTER) {
-                let r = Rect::from_min_size(pos2(xx, pos.y + 2.0), vec2(11.0, 11.0));
+                let r = Rect::from_min_size(pos2(xx, y + 2.0), vec2(11.0, 11.0));
                 egui::Spinner::new()
                     .size(11.0)
                     .color(motion::with_alpha(pal.text, 0.5 * dim))
                     .paint_at(ui, r);
                 xx = r.right() + 8.0;
+                right = right.max(r.right());
             }
             if let Some(err) = chart.study_errors.get(&uid) {
                 let first = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(err);
                 let r = painter.text(
-                    pos2(xx, pos.y),
+                    pos2(xx, y),
                     Align2::LEFT_TOP,
                     format!("{}  {}", ph::WARNING_CIRCLE, first.trim()),
                     sfont.clone(),
                     t.neg,
                 );
-                xx = r.right() + 8.0;
+                right = right.max(r.right());
             }
-            legend_backing(&painter, slot, pos, xx - 8.0, STUDY_ROW, pal, t, hovered);
+            legend_backing(&painter, slot, pos, right, height, pal, t, hovered);
             // Double-click the title for settings, as on TradingView.
             let mut title_resp = ui.interact(title_rect, Id::new(("legend-title", chart.id, uid)), Sense::click());
             if cut {
@@ -4283,7 +4760,7 @@ fn legend(
             if title_resp.secondary_clicked() {
                 actions.push(Action::StudyMenu(uid, title_rect.left_bottom()));
             }
-            pos.y += STUDY_ROW;
+            pos.y += height;
         }
         if toggle {
             legend_toggle(ui, &painter, chart, pos, pal, t);
@@ -4341,19 +4818,21 @@ fn more_row(
     chart: &Chart,
     hidden: &[u64],
     pos: Pos2,
+    inset: f32,
     pal: &Palette,
     t: &Theme,
     actions: &mut Vec<Action>,
 ) {
     let slot = painter.add(egui::Shape::Noop);
     let galley = painter.layout_no_wrap(trf!("{} more", hidden.len()), theme::regular(13.5), pal.text2);
-    let r = Rect::from_min_size(pos, galley.size());
+    let at = pos + vec2(inset, 0.0);
+    let r = Rect::from_min_size(at, galley.size());
     let resp = ui.interact(
         r.expand(3.0),
         Id::new(("legend-more", chart.id, hidden[0])),
         Sense::click(),
     );
-    painter.galley(pos, galley, pal.text2);
+    painter.galley(at, galley, pal.text2);
     legend_backing(painter, slot, pos, r.right(), STUDY_ROW, pal, t, resp.hovered());
     let names: Vec<String> = hidden
         .iter()
@@ -4455,6 +4934,148 @@ mod tests {
     use opentern_core::{Timeframe, Unit};
     use opentern_series::study::Instance;
 
+    #[test]
+    fn canvas_margins_are_fractions_of_pane_height() {
+        let style = super::super::ChartStyle {
+            top_margin: 25,
+            bottom_margin: 5,
+            ..Default::default()
+        };
+        for log in [false, true] {
+            let (lo, hi) = auto_range(&style, 100.0, 150.0, log, 0.0);
+            let y = YMap {
+                top: 0.0,
+                bottom: 200.0,
+                lo,
+                hi,
+                log,
+                invert: false,
+            };
+            assert!((y.y(150.0) - 50.0).abs() < 1e-4);
+            assert!((y.y(100.0) - 190.0).abs() < 1e-4);
+        }
+    }
+
+    /// The symbol's row: funding and values beside the title while they
+    /// fit, else under it from the title's text, whole groups to a row;
+    /// narrower, two aligned columns; narrower still, one.
+    #[test]
+    fn the_title_block_wraps_by_groups() {
+        let funding = vec![150.0];
+        let ohlc = vec![70.0, 72.0, 68.0, 75.0];
+        let more = vec![110.0, 60.0];
+        let groups = [funding.clone(), ohlc.clone(), more.clone()];
+        let rows = |p: &[Vec<(usize, f32)>]| {
+            p.iter()
+                .map(|g| g.iter().map(|c| c.0).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        // Wide: one row.
+        let p = title_block(&groups, 1, 200.0, 30.0, 1200.0);
+        assert!(rows(&p).iter().flatten().all(|&r| r == 0));
+        // Funding fits, the values don't: they go under, all on one row.
+        let p = title_block(&groups, 1, 200.0, 30.0, 560.0);
+        assert_eq!(rows(&p), vec![vec![0], vec![1; 4], vec![1, 1]]);
+        assert_eq!(p[1][0].1, 30.0, "from the legend's left edge");
+        // Narrower: O H L C on a row, change and volume on the next.
+        let p = title_block(&groups, 1, 200.0, 30.0, 340.0);
+        assert_eq!(rows(&p), vec![vec![1], vec![2; 4], vec![3, 3]]);
+        // Narrower still: two columns, shared by every group.
+        let p = title_block(&groups, 1, 200.0, 30.0, 230.0);
+        assert_eq!(rows(&p), vec![vec![1], vec![2, 2, 3, 3], vec![4, 4]]);
+        let second = 30.0 + 110.0 + COLUMN_GAP;
+        assert_eq!((p[1][1].1, p[1][3].1, p[2][1].1), (second, second, second));
+        assert_eq!((p[1][0].1, p[1][2].1, p[2][0].1), (30.0, 30.0, 30.0));
+        // Too narrow for that: one cell to a row.
+        let p = title_block(&groups, 1, 200.0, 30.0, 150.0);
+        assert_eq!(rows(&p), vec![vec![1], vec![2, 3, 4, 5], vec![6, 7]]);
+        // No funding: the values never split between the title's row and the next.
+        let p = title_block(&[ohlc, more], 0, 200.0, 30.0, 560.0);
+        assert!(rows(&p).iter().flatten().all(|&r| r == 1));
+    }
+
+    /// On the real chart: the values sit beside the title on a wide chart,
+    /// under it on a narrow one (funding shown), and never run past the
+    /// plot; when O H L C take two rows, their columns line up.
+    #[test]
+    fn the_symbols_values_fit_narrow_charts() {
+        let mut d = crate::drive::Driver::new("legend-narrow");
+        d.app.chart.style.show_volume = true;
+        let label = |s: &str| trc("ohlc", s).to_string();
+        for (width, grid) in [
+            (1600.0, crate::multi::Grid::One),
+            (1000.0, crate::multi::Grid::One),
+            (1000.0, crate::multi::Grid::TwoCols),
+            (1000.0, crate::multi::Grid::ThreeCols),
+        ] {
+            d.app.set_grid(grid);
+            d.app.chart.funding = Some((
+                d.app.chart.symbol.id.clone(),
+                -0.007087,
+                jiff::Timestamp::now().as_millisecond() + 3_600_000,
+            ));
+            d.screen = vec2(width, 640.0);
+            for _ in 0..3 {
+                d.frame(vec![]);
+            }
+            let plot = d.app.chart_ui.main_rect;
+            let texts: Vec<(String, Rect)> = d
+                .all_texts()
+                .into_iter()
+                .filter(|(_, r)| plot.contains(r.left_top()) && r.top() < plot.top() + 160.0)
+                .collect();
+            let find = |s: &str| texts.iter().find(|(t, _)| t == s).map(|(_, r)| *r);
+            let title = texts
+                .iter()
+                .find(|(s, _)| s.starts_with(d.app.chart.symbol.ticker()) && s.contains(" · "))
+                .map(|(_, r)| *r)
+                .expect("the title");
+            let (o, h, l, c) = (
+                find(&label("O")).expect("O"),
+                find(&label("H")).expect("H"),
+                find(&label("L")).expect("L"),
+                find(&label("C")).expect("C"),
+            );
+            let vol = texts.iter().find(|(s, _)| s.starts_with("Vol ")).expect("volume").1;
+            for r in [o, h, l, c, vol] {
+                assert!(r.right() <= plot.right(), "{grid:?} at {width}: inside the plot");
+            }
+            if width == 1600.0 {
+                assert!((o.top() - title.top()).abs() < 4.0, "beside the title on a wide chart");
+            } else {
+                assert!(o.top() > title.top() + 10.0, "{grid:?}: under the title");
+            }
+            if (o.top() - l.top()).abs() > 4.0 {
+                assert_eq!((o.left(), h.left()), (l.left(), c.left()), "{grid:?}: columns line up");
+            }
+        }
+        assert_eq!(d.app.panics, 0);
+    }
+
+    /// An indicator's values stay beside its name while they fit, else
+    /// go under it together, as many to a row as fit.
+    #[test]
+    fn study_values_move_under_the_name_together() {
+        let w = [60.0, 60.0, 60.0];
+        assert_eq!(
+            study_values(&w, 150.0, 10.0, 500.0),
+            vec![(0, 150.0), (0, 218.0), (0, 286.0)]
+        );
+        assert_eq!(
+            study_values(&w, 150.0, 10.0, 300.0),
+            vec![(1, 10.0), (1, 78.0), (1, 146.0)]
+        );
+        assert_eq!(
+            study_values(&w, 150.0, 10.0, 150.0),
+            vec![(1, 10.0), (1, 78.0), (2, 10.0)]
+        );
+        // No name shown: they start on its row.
+        assert_eq!(
+            study_values(&w, 10.0, 10.0, 150.0),
+            vec![(0, 10.0), (0, 78.0), (1, 10.0)]
+        );
+    }
+
     fn execution_marks_bar() -> Bar {
         Bar {
             time: 0,
@@ -4462,6 +5083,7 @@ mod tests {
             high: 102.0,
             low: 98.0,
             close: 100.0,
+            quote_volume: None,
             volume: 1.0,
         }
     }
@@ -4495,6 +5117,7 @@ mod tests {
                 lo: 90.0,
                 hi: 110.0,
                 log: false,
+                invert: false,
             };
             let bars = [execution_marks_bar(); 2];
             draw_trades(ui.painter(), marks, &bars, &y, &x, 0, 1, rect);
@@ -4687,6 +5310,7 @@ mod tests {
                         trades,
                         signal_labels: labels,
                         quantity,
+                        ..Default::default()
                     };
                     let shapes = paint_execution_marks(&marks, 50.0);
                     if !trades {
@@ -4705,6 +5329,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trade_links_and_average_price_hide_on_their_own() {
+        use opentern_engine::{Broker, OrderKind};
+        let bar = execution_marks_bar();
+        let mut broker = Broker::new(Default::default());
+        execution_marks_order(&mut broker, "E", OrderKind::Entry, true, 3.0, "");
+        broker.open_bar(0, &bar);
+        execution_marks_order(&mut broker, "E", OrderKind::Close, false, 1.25, "Reduce");
+        broker.open_bar(1, &bar);
+        let mut marks = crate::strategy::marks(&broker);
+        assert_eq!(marks.links.len(), 1);
+        assert!(marks.position.is_some());
+        marks.style.trades = false;
+        let lines = |links, average| {
+            let mut m = marks.clone();
+            m.style.links = links;
+            m.style.average = average;
+            paint_execution_marks(&m, 50.0)
+        };
+        let both = lines(true, true);
+        let link = lines(true, false);
+        let average = lines(false, true);
+        assert!(lines(false, false).is_empty());
+        assert!(!link.is_empty() && !average.is_empty());
+        assert_eq!(link.len() + average.len(), both.len());
+        // The average line spans the chart; the link stays between its bars.
+        let wide = |s: &[egui::Shape]| {
+            let r = s.iter().fold(Rect::NOTHING, |r, s| r.union(s.visual_bounding_rect()));
+            r.width() > 250.0
+        };
+        assert!(wide(&average) && !wide(&link));
+        // Trade marks don't depend on either.
+        marks.style.trades = true;
+        let heads = |links, average| {
+            let mut m = marks.clone();
+            m.style.links = links;
+            m.style.average = average;
+            execution_mark_heads(&paint_execution_marks(&m, 50.0)).len()
+        };
+        assert_eq!(heads(false, false), heads(true, true));
+    }
+
     fn study(source: &str) -> (StudyView, Vec<Bar>) {
         let script = opentern_pine::compile(source, "plots.pine", Default::default()).unwrap();
         let meta = script.meta();
@@ -4716,6 +5382,7 @@ mod tests {
                 high: 12.0 + i as f64,
                 low: 9.0 + i as f64,
                 close: 11.0 + i as f64,
+                quote_volume: None,
                 volume: 100.0,
             })
             .collect::<Vec<_>>();
@@ -4736,6 +5403,54 @@ mod tests {
         let mut values = Vec::new();
         autoscale_plot(s, pi, pane, 0, 4, 5, |value| values.push(value));
         values
+    }
+
+    /// A fill goes where its plots are (issue #63): between two
+    /// `force_overlay` plots it's on the main chart, not the study's pane.
+    #[test]
+    fn a_fill_follows_its_plots_to_the_chart() {
+        let (s, _) = study(
+            r#"//@version=6
+indicator("Forced fill", overlay=false)
+p0 = plot(close)
+p1 = plot(close * 1.01, force_overlay=true)
+p2 = plot(close * 0.99, force_overlay=true)
+fill(p1, p2, color=color.new(color.fuchsia, 80))
+fill(p0, p1)
+h1 = hline(1)
+h2 = hline(2)
+fill(h1, h2)
+"#,
+        );
+        assert_eq!(fill_pane(&s, 0), Some(0), "on the chart, with its plots");
+        assert_eq!(fill_pane(&s, 1), None, "plots on two panes");
+        assert_eq!(fill_pane(&s, 2), Some(7), "hlines: the study's pane");
+    }
+
+    /// A fill between hidden plots fits its pane (issue #63): the plots
+    /// don't stretch the scale themselves, the fill does.
+    #[test]
+    fn a_fill_between_hidden_plots_fits_its_pane() {
+        let (s, _) = study(
+            r#"//@version=6
+indicator("Hidden fill", overlay=false)
+p1 = plot(close * 10, display=display.none)
+p2 = plot(close * 20, display=display.none)
+fill(p1, p2, color=color.new(color.fuchsia, 60))
+"#,
+        );
+        let mut plots = Vec::new();
+        for pi in 0..2 {
+            autoscale_plot(&s, pi, 7, 0, 4, 5, |v| plots.push(v));
+        }
+        assert!(plots.is_empty(), "hidden plots alone don't scale: {plots:?}");
+        let mut fill = Vec::new();
+        autoscale_fill(&s, 0, 7, 0, 4, 5, |v| fill.push(v));
+        let (lo, hi) = fill
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+        assert_eq!((lo, hi), (110.0, 300.0));
+        autoscale_fill(&s, 0, 0, 0, 4, 5, |_| panic!("not on the main chart"));
     }
 
     #[test]
@@ -4842,6 +5557,7 @@ plot(close, show_last=1, offset=-99999, trackprice=true)
             high: 14.0,
             low: 6.0,
             close: 12.0,
+            quote_volume: None,
             volume: 100.0,
         }];
         let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
@@ -4856,6 +5572,7 @@ plot(close, show_last=1, offset=-99999, trackprice=true)
             lo: 0.0,
             hi: 20.0,
             log: false,
+            invert: false,
         };
         let ctx = egui::Context::default();
         for (open, close) in [(8.0, 12.0), (12.0, 8.0), (10.0, 10.0)] {
@@ -4909,6 +5626,7 @@ plot(close, show_last=1, offset=-99999, trackprice=true)
             high: 14.0,
             low: 6.0,
             close: 12.0,
+            quote_volume: None,
             volume: 100.0,
         }];
         let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
@@ -4923,6 +5641,7 @@ plot(close, show_last=1, offset=-99999, trackprice=true)
             lo: 0.0,
             hi: 20.0,
             log: false,
+            invert: false,
         };
         let ctx = egui::Context::default();
         // The wick quads' vertical spans (wicks are painted first).
@@ -4986,6 +5705,7 @@ plot(close, show_last=1, offset=-99999, trackprice=true)
                 lo: 0.0,
                 hi: 20.0,
                 log: false,
+                invert: false,
             };
             draw_study(ui.painter(), bars, s, 7, &y, &x, 0, 4, bars.len(), 1.0, rect);
         });
@@ -5046,8 +5766,11 @@ plot(close, show_last=1, offset=-99999, trackprice=true)
                 lo: 0.0,
                 hi: 20.0,
                 log: false,
+                invert: false,
             };
-            draw_study_fills(ui.painter(), s, &y, &x, 0, 4, bars.len(), 1.0, rect);
+            for fi in 0..s.meta().fills.len() {
+                draw_fill(ui.painter(), s, fi, &y, &x, 0, 4, bars.len(), rect);
+            }
         });
         out.textures_delta.clear();
         out.shapes
@@ -5085,6 +5808,24 @@ fill(a, b, top_value=high, bottom_value=low, top_color=color.red, bottom_color=c
         assert!(!s.plot_shown(2, Display::STATUS_LINE) && !s.plot_shown(3, Display::DATA_WINDOW));
     }
 
+    /// TradingView's RSI fades its gradients to a clear colour, against a
+    /// hidden, uneditable midline (issue #63): both are drawn.
+    #[test]
+    fn gradients_that_fade_to_clear_are_drawn() {
+        let (s, bars) = study(
+            r#"//@version=6
+indicator("RSI fills")
+p = plot(close)
+mid = plot(12, color=na, editable=false, display=display.none)
+fill(p, mid, 16, 12, top_color=color.new(color.green, 0), bottom_color=color.new(color.green, 100))
+fill(p, mid, 12, 0, top_color=color.new(color.red, 100), bottom_color=color.new(color.red, 0))
+"#,
+        );
+        let meshes = fill_mesh(&s, &bars);
+        assert_eq!(meshes.len(), 2);
+        assert!(meshes.iter().all(|m| !m.is_empty()), "{meshes:?}");
+    }
+
     #[test]
     fn fills_follow_fillgaps_and_show_last() {
         let source = |extra: &str| {
@@ -5094,7 +5835,9 @@ fill(a, b, top_value=high, bottom_value=low, top_color=color.red, bottom_color=c
         };
         let quads = |extra: &str| {
             let (s, bars) = study(&source(extra));
-            fill_mesh(&s, &bars).concat().len() / 6
+            // Each bar's piece is three quads of four corners: the fill
+            // and its two soft edges.
+            fill_mesh(&s, &bars).concat().len() / 12
         };
         // Bars 0-1 and 3-4 join; bar 2 is a gap.
         assert_eq!(quads(""), 2);
@@ -5297,5 +6040,74 @@ plot(bar_index == 2 ? na : close, linewidth=changed ? 4 : 1,
         assert_eq!(next_second(59_000), Duration::from_millis(5));
         // Past the close, before the new bar arrives: still once a second.
         assert_eq!(next_second(-250), Duration::from_millis(755));
+    }
+
+    /// Past the newest bar there's about two years of empty chart to
+    /// scroll into and draw on, with its dates on the time axis; the price
+    /// scale holds still there instead of fitting nothing.
+    #[test]
+    fn the_chart_scrolls_two_years_ahead_with_dates() {
+        let mut d = crate::drive::Driver::new("future-canvas");
+        d.screen = vec2(1000.0, 640.0);
+        d.app.set_interval(Timeframe::parse("1D").unwrap());
+        d.wait(|a| a.chart.tf == Timeframe::parse("1D").unwrap() && a.chart.bars.len() > 300);
+        // A year and a bit on screen: two years ahead is the limit then.
+        d.app.chart.view.bar_w = 1.5;
+        d.app.chart.view.right = d.app.chart.latest_right();
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let main = d.app.chart_ui.main_rect;
+        let scale = |d: &mut crate::drive::Driver| {
+            let mut v: Vec<String> = d
+                .all_texts()
+                .into_iter()
+                .filter(|(_, r)| r.left() >= main.right() && main.y_range().contains(r.center().y))
+                .map(|(s, _)| s)
+                .collect();
+            v.sort();
+            v
+        };
+        let prices = scale(&mut d);
+        assert!(!prices.is_empty());
+
+        d.app.chart.view.right = 1e12;
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let chart = &d.app.chart;
+        let right = chart.view.right;
+        assert_eq!(right, chart.max_right(main.width()));
+        assert_eq!(right, chart.last_index() + 0.5 + chart.future_slots());
+        assert_eq!(chart.future_slots(), 730.0);
+        // Every date under the empty chart is where it says: its month (or
+        // a year's January) at the slot it's centred on.
+        let bar_w = chart.view.bar_w;
+        let (n, at) = (chart.bars.len(), |x: f32| right - f64::from((main.right() - x) / bar_w));
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let axis: Vec<(String, f64)> = d
+            .all_texts()
+            .into_iter()
+            .filter(|(s, r)| {
+                r.top() > main.bottom()
+                    && r.right() < main.right()
+                    && (months.contains(&s.as_str()) || s.parse::<i16>().is_ok())
+            })
+            .map(|(s, r)| (s, at(r.center().x)))
+            .collect();
+        assert!(axis.len() >= 3, "{axis:?}");
+        let chart = &d.app.chart;
+        for (label, i) in &axis {
+            assert!(*i > n as f64, "{label} past the last bar");
+            let date = jiff::Timestamp::from_millisecond(chart.slot_time(i.round() as usize).unwrap())
+                .unwrap()
+                .to_zoned(jiff::tz::TimeZone::UTC);
+            let ok = match label.parse::<i16>() {
+                Ok(y) => y == date.year() && date.month() == 1,
+                Err(_) => months.get(date.month() as usize - 1) == Some(&label.as_str()),
+            };
+            assert!(ok, "{label} at {date}");
+        }
+        assert_eq!(scale(&mut d), prices, "the price scale holds still");
     }
 }

@@ -10,7 +10,7 @@ use crate::chart::style::SeriesKind;
 use crate::dialogs::{Modal, TemplateKind};
 use crate::i18n::{nt, tr, trf, trm};
 use crate::icons::ph;
-use crate::keys::Action;
+use crate::keys::{Action, Hold};
 use crate::motion;
 use crate::theme::{self, Theme};
 use crate::widgets as w;
@@ -62,7 +62,7 @@ impl Widget {
         Widget::Claude,
     ];
 
-    fn icon(self) -> &'static str {
+    pub(crate) fn icon(self) -> &'static str {
         match self {
             Widget::Watchlist => ph::LIST_BULLETS,
             Widget::Alerts => ph::ALARM,
@@ -216,7 +216,14 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(t.sidebar)
-                    .inner_margin(Margin::symmetric(10, 0)),
+                    // 8 at the right, as the top bar: the window buttons
+                    // sit over its right end.
+                    .inner_margin(Margin {
+                        left: 10,
+                        right: 8,
+                        top: 0,
+                        bottom: 0,
+                    }),
             )
             .show(ui, |ui| self.workspace_bar(ui, &t));
         egui::Panel::top("top-bar")
@@ -377,20 +384,22 @@ impl App {
 
     // ------------------------------------------------------------ top bar
 
-    /// The app's own buttons, at the right of the workspaces row: the
-    /// market overview, the multi-chart grid, the layout menu, full screen,
+    /// The app's own buttons, at the right of the top bar: the market
+    /// overview, the multi-chart view, the layout menu, full screen,
     /// snapshot and Settings. Laid out right to left.
     pub(crate) fn app_buttons(&mut self, ui: &mut Ui, t: &Theme, compact: bool) {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        // Settings, snapshot and full screen in columns: Settings over the
+        // right rail, the window buttons above all three (`titlebar.rs`).
+        ui.spacing_mut().item_spacing.x = w::SQUARE_GAP;
         let open = self.settings.is_some();
-        if w::bar_button(ui, t, Some(ph::GEAR_SIX), "", "", open).clicked() {
+        if w::bar_square(ui, t, ph::GEAR_SIX, "", open).clicked() {
             if open {
                 self.settings = None;
             } else {
                 self.open_settings(crate::settings::Cat::General);
             }
         }
-        let snap = w::bar_button(ui, t, Some(ph::CAMERA), "", tr("Take a snapshot (Alt+S)"), false);
+        let snap = w::bar_square(ui, t, ph::CAMERA, tr("Take a snapshot (Alt+S)"), false);
         egui::Popup::menu(&snap).show(|ui| {
             ui.set_width(220.0);
             ui.spacing_mut().item_spacing.y = 1.0;
@@ -411,8 +420,8 @@ impl App {
         });
         let full = ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false));
         let glyph = if full { ph::CORNERS_IN } else { ph::CORNERS_OUT };
-        if w::bar_button(ui, t, Some(glyph), "", tr("Fullscreen mode (Shift F)"), full).clicked() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        if w::bar_square(ui, t, glyph, tr("Fullscreen mode (Shift F)"), full).clicked() {
+            crate::titlebar::toggle_fullscreen(ui.ctx(), self.own_titlebar);
         }
         w::vdivider(ui, t);
         // The layout's name with a caret, as on TradingView; a folder
@@ -434,7 +443,14 @@ impl App {
         egui::Popup::menu(&resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.layout_menu(ui, t));
-        let resp = w::bar_button(ui, t, Some(ph::LAYOUT), "", tr("Select layout"), self.chart_count() > 1);
+        let resp = w::bar_button(
+            ui,
+            t,
+            Some(ph::LAYOUT),
+            "",
+            tr("Multi-chart view"),
+            self.chart_count() > 1,
+        );
         egui::Popup::menu(&resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.grid_menu(ui, t));
@@ -454,6 +470,7 @@ impl App {
         // take the space that's left and never runs underneath it.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            self.app_buttons(ui, t, compact);
 
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
@@ -992,17 +1009,13 @@ impl App {
                 }
             });
             w::hdivider(ui, t, TOOLBAR_W);
+            let tip = self
+                .keys
+                .tip(tr("Magnet mode: snap to open, high, low, close"), Action::Magnet);
+            // Lit as it works now: flipped while its key is held.
+            let held = self.keys.held(Hold::Magnet, ui.input(|i| i.modifiers));
             let l = &mut self.layout;
-            if w::tool_button(
-                ui,
-                t,
-                ph::MAGNET,
-                tr("Magnet mode: snap to open, high, low, close"),
-                l.magnet,
-                36.0,
-            )
-            .clicked()
-            {
+            if w::tool_button(ui, t, ph::MAGNET, &tip, l.magnet != held, 36.0).clicked() {
                 l.magnet = !l.magnet;
             }
             // TradingView's pencil: the same switch as Settings → Drawings →
@@ -1083,20 +1096,23 @@ impl App {
         });
     }
 
-    /// The tool a group shows: the last one picked from it.
-    fn group_tool(&self, g: Group) -> Tool {
+    /// The tool a group shows: the last one picked from it (one of its
+    /// own: layouts saved before Measure and Zoom had no group may hold
+    /// one of them as the Cursors' tool).
+    pub(crate) fn group_tool(&self, g: Group) -> Tool {
         self.layout
             .group_tools
             .iter()
-            .find(|(x, _)| *x == g)
+            .find(|(x, t)| *x == g && g.tools().contains(t))
             .map(|(_, t)| *t)
             .unwrap_or(g.tools()[0])
     }
 
     pub(crate) fn pick_tool(&mut self, tool: Tool) {
-        let g = tool.group();
-        self.layout.group_tools.retain(|(x, _)| *x != g);
-        self.layout.group_tools.push((g, tool));
+        if let Some(g) = tool.group() {
+            self.layout.group_tools.retain(|(x, _)| *x != g);
+            self.layout.group_tools.push((g, tool));
+        }
         self.layout.tool = tool;
         self.chart_ui.draw.cancel();
     }
@@ -1106,8 +1122,7 @@ impl App {
     /// opens the list (where tools are starred, too).
     fn tool_group(&mut self, ui: &mut Ui, t: &Theme, g: Group) {
         let shown = self.group_tool(g);
-        let active =
-            self.layout.tool.group() == g && self.layout.tool != Tool::DatePriceRange && self.layout.tool != Tool::Zoom;
+        let active = self.layout.tool.group() == Some(g);
         let resp = w::tool_button(
             ui,
             t,
@@ -1381,6 +1396,12 @@ impl App {
         self.chart.touch();
     }
 
+    /// Upside down: high at the bottom (Alt I, as on TradingView).
+    pub(crate) fn toggle_invert_scale(&mut self) {
+        self.chart.invert = !self.chart.invert;
+        self.chart.touch();
+    }
+
     /// Percent scale (Alt P, as on TradingView).
     pub(crate) fn toggle_percent_scale(&mut self) {
         self.chart.percent = !self.chart.percent;
@@ -1454,6 +1475,11 @@ impl App {
                     });
                 let secs = 60 - (now.second() as u64).min(59);
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
+                // Trading sessions, when the Calendar's Sessions view puts
+                // them here; the date ranges keep their room.
+                if self.sessions_in_bar() {
+                    self.session_chips(ui, t, 340.0);
+                }
             }
             w::vdivider(ui, t);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1611,9 +1637,9 @@ impl App {
     /// One chart in `ui`'s rect (the active one, or a slot swapped in).
     pub(crate) fn chart_area_in(&mut self, ui: &mut Ui, t: &Theme) {
         // Its colours are the app theme's (each theme keeps its own).
-        if self.chart.style.follow_theme(t.name) {
+        if self.chart.style.follow_theme(t) {
             if let Some(g) = &mut self.chart.style_given {
-                g.follow_theme(t.name);
+                g.follow_theme(t);
             }
             self.chart.touch();
         }
@@ -1639,9 +1665,12 @@ impl App {
                 .cloned()
                 .unwrap_or_else(|| crate::chart::draw::DrawStyle::for_tool(tool))
         };
+        let mods = ui.input(|i| i.modifiers);
         let tools = crate::chart::drawing_ui::Tools {
             tool: self.layout.tool,
-            magnet: self.layout.magnet,
+            // Holding the magnet's key turns it on, or off, for the moment.
+            magnet: self.layout.magnet != self.keys.held(Hold::Magnet, mods),
+            straight: self.keys.held(Hold::Straight, mods),
             lock_all: self.layout.lock_drawings,
             hide_all: self.layout.hide_drawings,
             style: &styles,
@@ -1650,10 +1679,10 @@ impl App {
         let actions = crate::chart::ui::show(ui, &mut self.chart, &mut self.chart_ui, t, interactive, &tools);
         let finished = self.chart_ui.draw.finished;
         // A drawing tool stays picked until another is (or Esc), unless
-        // Settings → Drawings says back to the cursor; zooming is always one
-        // go, as on TradingView.
+        // Settings → Drawings says back to the cursor; zooming and measuring
+        // are always one go, as on TradingView.
         if finished
-            && (self.layout.tool == Tool::Zoom
+            && (matches!(self.layout.tool, Tool::Zoom | Tool::Measure)
                 || (self.back_to_cursor && self.layout.tool.is_drawing() && !self.layout.tool.is_brush()))
         {
             self.layout.tool = Tool::Cross;

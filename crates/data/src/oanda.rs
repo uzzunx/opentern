@@ -5,7 +5,7 @@
 
 use crate::builder::BarBuilder;
 use crate::provider::{self, Error, Live, Provider, Result, num};
-use opentern_core::{Bar, Symbol, Timeframe, Unit};
+use opentern_core::{AssetKind, Bar, Symbol, Timeframe, Unit};
 use std::io::BufRead;
 use std::time::Duration;
 
@@ -45,19 +45,42 @@ pub fn granularity(tf: Timeframe) -> Option<&'static str> {
     })
 }
 
-/// "OANDA:EURUSD" → "EUR_USD"; "OANDA:XAUUSD" → "XAU_USD".
+/// "OANDA:EURUSD" → "EUR_USD"; "OANDA:HK33HKD" → "HK33_HKD". OANDA's quote
+/// currency is always the last three letters, whatever it is (HKD, CHF…).
+/// Anything that isn't letters and digits goes as typed (OANDA says no).
 pub fn instrument(sym: &Symbol) -> String {
     let t = sym.ticker();
-    if t.contains('_') {
-        return t.to_string();
+    if t.len() > 3 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
+        let cut = t.len() - 3;
+        format!("{}_{}", &t[..cut], &t[cut..])
+    } else {
+        t.to_string()
     }
-    if t.len() == 6 {
-        return format!("{}_{}", &t[..3], &t[3..]);
+}
+
+/// OANDA's days run 17:00 to 17:00 New York, forex's trading day (its own
+/// default), as on TradingView and MetaTrader: five a week, Monday to
+/// Friday, where UTC days made a two-hour Sunday "day". Hour bars follow
+/// (4h: 17:00, 21:00, 01:00 ...), as the resampler builds other pairs'
+/// (`resample::Day::Forex`). Weeks and months are built from the days.
+const ALIGNMENT: &str = "dailyAlignment=17&alignmentTimezone=America%2FNew_York";
+
+/// A day opens at 17:00 New York the evening before: dated by its trading
+/// day (`resample::forex_date`), at 00:00 UTC like every source's days.
+fn date_days(tf: Timeframe, mut bars: Vec<Bar>) -> Vec<Bar> {
+    if !tf.is_intraday() {
+        for b in &mut bars {
+            b.time = crate::resample::forex_date(b.time);
+        }
     }
-    match provider::split_pair(t) {
-        Some((b, q)) => format!("{b}_{q}"),
-        None => t.to_string(),
-    }
+    bars
+}
+
+/// The clock a live stream's bars are built on: New York's, so the 17:00
+/// grid holds across a clock change, with forex's trading days.
+fn builder(tf: Timeframe, last: Option<Bar>) -> BarBuilder {
+    let ny = jiff::tz::TimeZone::get("America/New_York").unwrap_or(jiff::tz::TimeZone::UTC);
+    BarBuilder::new(tf, ny, last).forex_days()
 }
 
 pub(crate) fn parse_candles(v: &serde_json::Value) -> Result<Vec<Bar>> {
@@ -77,11 +100,64 @@ pub(crate) fn parse_candles(v: &serde_json::Value) -> Result<Vec<Bar>> {
                 high: num(&m["h"])?,
                 low: num(&m["l"])?,
                 close: num(&m["c"])?,
+                quote_volume: None,
                 volume: c["volume"].as_f64().unwrap_or(0.0),
             })
         })
         .collect())
 }
+
+/// The account's instruments reply → symbols: "EUR_USD" → `OANDA:EURUSD`.
+/// CURRENCY is forex, METAL a spot commodity; a CFD is a coin ("BTC_USD"),
+/// a commodity ("BCO_USD", "WTICO_USD") or, like the indices, bonds and
+/// yields, an index ("SPX500_USD", "USB10Y_USD").
+pub(crate) fn parse_instruments(v: &serde_json::Value) -> Result<Vec<Symbol>> {
+    if let Some(m) = v["errorMessage"].as_str() {
+        return Err(Error::Bad(format!("OANDA: {m}")));
+    }
+    let empty = Vec::new();
+    Ok(v["instruments"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(|i| {
+            let name = i["name"].as_str()?;
+            let base = name.split('_').next().unwrap_or(name);
+            let kind = match i["type"].as_str()? {
+                "CURRENCY" => AssetKind::Forex,
+                "METAL" => AssetKind::Commodity,
+                "CFD" if crate::feeds::COINS.iter().any(|(b, _)| *b == base) || OANDA_COINS.contains(&base) => {
+                    AssetKind::Crypto
+                }
+                "CFD" if COMMODITY_CFDS.contains(&base) => AssetKind::Commodity,
+                // Indices, bonds and yields: no bond kind exists, so they
+                // sit under Indices.
+                "CFD" => AssetKind::Index,
+                _ => return None,
+            };
+            let ticker: String = name.chars().filter(|c| *c != '_').collect();
+            Some(Symbol {
+                id: format!("OANDA:{ticker}"),
+                description: i["displayName"].as_str().unwrap_or(name).replace('/', " / "),
+                kind,
+                currency: ticker.get(ticker.len().saturating_sub(3)..).unwrap_or("USD").into(),
+                tick_size: if kind == AssetKind::Forex {
+                    opentern_core::forex_tick(&ticker)
+                } else {
+                    10f64.powi(-i["displayPrecision"].as_i64().unwrap_or(2) as i32)
+                },
+                min_qty: 0.0,
+                timezone: "UTC".into(),
+            })
+        })
+        .collect())
+}
+
+/// OANDA's coins that `feeds::COINS` doesn't carry (it keeps 30).
+const OANDA_COINS: [&str; 2] = ["EOS", "NEO"];
+
+/// OANDA's commodity CFD bases ("BCO_USD" is Brent, "WTICO_USD" WTI).
+const COMMODITY_CFDS: [&str; 8] = ["BCO", "WTICO", "NATGAS", "CORN", "SOYBN", "WHEAT", "SUGAR", "COPPER"];
 
 /// A pricing-stream line → (time, mid price).
 pub(crate) fn parse_price(v: &serde_json::Value) -> Option<(i64, f64)> {
@@ -111,26 +187,47 @@ impl Oanda {
         }
     }
 
-    fn candles(&self, sym: &Symbol, tf: Timeframe, query: &str) -> Result<Vec<Bar>> {
-        let g = granularity(tf).ok_or_else(|| Error::Bad(format!("OANDA has no {} bars", tf.label())))?;
-        let url = format!(
-            "{}/v3/instruments/{}/candles?granularity={g}&price=M&dailyAlignment=0&alignmentTimezone=UTC&weeklyAlignment=Monday{query}",
-            self.rest(),
-            instrument(sym)
-        );
+    /// One cheap request that needs the token and the account (`check`).
+    pub fn check(&self) -> Result<()> {
+        let url = format!("{}/v3/accounts/{}/summary", self.rest(), self.account);
         let auth = format!("Bearer {}", self.token);
-        parse_candles(&provider::get_json_with(
+        provider::get_json_with(&self.agent, &url, &[("Authorization", &auth)]).map(|_| ())
+    }
+
+    /// The account's tradable instruments (what symbol search lists).
+    pub fn instruments(&self) -> Result<Vec<Symbol>> {
+        let url = format!("{}/v3/accounts/{}/instruments", self.rest(), self.account);
+        let auth = format!("Bearer {}", self.token);
+        parse_instruments(&provider::get_json_with(
             &self.agent,
             &url,
             &[("Authorization", &auth)],
         )?)
+    }
+
+    fn candles(&self, sym: &Symbol, tf: Timeframe, query: &str) -> Result<Vec<Bar>> {
+        let g = granularity(tf).ok_or_else(|| Error::Bad(format!("OANDA has no {} bars", tf.label())))?;
+        let url = format!(
+            "{}/v3/instruments/{}/candles?granularity={g}&price=M&{ALIGNMENT}{query}",
+            self.rest(),
+            instrument(sym)
+        );
+        let auth = format!("Bearer {}", self.token);
+        Ok(date_days(
+            tf,
+            parse_candles(&provider::get_json_with(
+                &self.agent,
+                &url,
+                &[("Authorization", &auth)],
+            )?)?,
+        ))
     }
 }
 
 impl Provider for Oanda {
     fn natives(&self) -> Vec<Timeframe> {
         [
-            "5s", "15s", "30s", "1m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1D", "1W", "1M",
+            "5s", "15s", "30s", "1m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1D",
         ]
         .iter()
         .filter_map(|s| Timeframe::parse(s))
@@ -143,12 +240,13 @@ impl Provider for Oanda {
 
     fn since(&self, sym: &Symbol, tf: Timeframe, start: i64) -> Result<Vec<Bar>> {
         let mut out: Vec<Bar> = Vec::new();
-        let mut from = start;
+        // A day dated `start` opened at 17:00 New York the evening before.
+        let mut from = if tf.is_intraday() { start } else { start - 7 * 3_600_000 };
         loop {
             let page = self.candles(sym, tf, &format!("&from={}&count={COUNT}", provider::rfc3339(from)))?;
             let n = page.len();
             for b in page {
-                if out.last().is_none_or(|l| b.time > l.time) {
+                if b.time >= start && out.last().is_none_or(|l| b.time > l.time) {
                     out.push(b);
                 }
             }
@@ -175,7 +273,7 @@ impl Provider for Oanda {
 
     fn stream(&self, sym: &Symbol, tf: Timeframe, sink: &mut dyn FnMut(Live) -> bool) -> Result<()> {
         let last = self.latest(sym, tf, 1)?.pop();
-        let mut builder = BarBuilder::new(tf, jiff::tz::TimeZone::UTC, last);
+        let mut builder = builder(tf, last);
         let host = if self.live {
             "https://stream-fxtrade.oanda.com"
         } else {
@@ -224,6 +322,77 @@ impl Provider for Oanda {
 mod tests {
     use super::*;
 
+    /// Days run 17:00 to 17:00 New York, dated by their trading day, and
+    /// hour bars follow; history and the live stream alike, across the
+    /// clock change (8 Mar 2026).
+    #[test]
+    fn days_run_from_five_in_new_york() {
+        let tf = |s: &str| Timeframe::parse(s).unwrap();
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let bar = |t| Bar {
+            time: t,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            quote_volume: None,
+            volume: 1.0,
+        };
+        assert!(ALIGNMENT.contains("dailyAlignment=17&alignmentTimezone=America%2FNew_York"));
+        assert!(
+            !Oanda::new("t", "a", false).natives().contains(&tf("1W")),
+            "weeks are built from days"
+        );
+        // Thursday 17:00 EST opens Friday's day; Sunday 17:00 EDT Monday's.
+        let days = date_days(
+            tf("1D"),
+            vec![bar(ms("2026-03-05T22:00:00Z")), bar(ms("2026-03-08T21:00:00Z"))],
+        );
+        assert_eq!(days[0].time, ms("2026-03-06T00:00:00Z"));
+        assert_eq!(days[1].time, ms("2026-03-09T00:00:00Z"));
+        let hours = date_days(tf("4h"), vec![bar(ms("2026-03-08T21:00:00Z"))]);
+        assert_eq!(hours[0].time, ms("2026-03-08T21:00:00Z"), "hour bars keep their open");
+        // Live: Friday 13:00 EST was the last 4h bar of the week.
+        let b = builder(tf("4h"), Some(bar(ms("2026-03-06T18:00:00Z"))));
+        assert_eq!(
+            b.bucket(ms("2026-03-08T21:30:00Z")),
+            ms("2026-03-08T21:00:00Z"),
+            "Sunday 17:30 EDT"
+        );
+        assert_eq!(
+            b.bucket(ms("2026-03-09T06:00:00Z")),
+            ms("2026-03-09T05:00:00Z"),
+            "Monday 02:00 EDT"
+        );
+        let d = builder(tf("1D"), None);
+        assert_eq!(
+            d.bucket(ms("2026-03-06T21:59:00Z")),
+            ms("2026-03-06T00:00:00Z"),
+            "Friday 16:59 EST"
+        );
+        assert_eq!(
+            d.bucket(ms("2026-03-08T21:30:00Z")),
+            ms("2026-03-09T00:00:00Z"),
+            "Sunday 17:30 EDT"
+        );
+        assert_eq!(
+            d.bucket(ms("2026-03-09T20:59:00Z")),
+            ms("2026-03-09T00:00:00Z"),
+            "Monday 16:59 EDT"
+        );
+        assert_eq!(
+            d.bucket(ms("2026-03-09T21:00:00Z")),
+            ms("2026-03-10T00:00:00Z"),
+            "Monday 17:00 EDT"
+        );
+        let w = builder(tf("1W"), None);
+        assert_eq!(
+            w.bucket(ms("2026-03-08T21:30:00Z")),
+            ms("2026-03-09T00:00:00Z"),
+            "a week from Sunday's open"
+        );
+    }
+
     #[test]
     fn parses_candles_and_prices() {
         let v = serde_json::json!({"instrument":"EUR_USD","granularity":"H1","candles":[
@@ -240,6 +409,14 @@ mod tests {
             ("WTICOUSD", "WTICO_USD"),
             ("BCOUSD", "BCO_USD"),
             ("NATGASUSD", "NATGAS_USD"),
+            // Quotes `split_pair` doesn't know: always the last three letters.
+            ("HK33HKD", "HK33_HKD"),
+            ("CH20CHF", "CH20_CHF"),
+            ("AU200AUD", "AU200_AUD"),
+            ("USB10YUSD", "USB10Y_USD"),
+            // Typed oddities go as they are, never cut inside a letter.
+            ("AÄBC", "AÄBC"),
+            ("EUR_USD", "EUR_USD"),
         ] {
             assert_eq!(instrument(&Symbol::bare(&format!("OANDA:{t}"))), want);
         }
@@ -247,5 +424,45 @@ mod tests {
         for s in opentern_core::spot_commodities() {
             assert!(instrument(&s).ends_with("_USD"), "{}", s.id);
         }
+    }
+
+    #[test]
+    fn parses_the_accounts_instruments() {
+        let v = serde_json::json!({"instruments":[
+            {"name":"EUR_USD","type":"CURRENCY","displayName":"EUR/USD","displayPrecision":5},
+            {"name":"USD_JPY","type":"CURRENCY","displayName":"USD/JPY","displayPrecision":3},
+            {"name":"XAU_USD","type":"METAL","displayName":"Gold","displayPrecision":3},
+            {"name":"SPX500_USD","type":"CFD","displayName":"S&P 500","displayPrecision":1},
+            {"name":"BTC_USD","type":"CFD","displayName":"Bitcoin","displayPrecision":1},
+            {"name":"EOS_USD","type":"CFD","displayName":"EOS","displayPrecision":4},
+            {"name":"BCO_USD","type":"CFD","displayName":"Brent Crude Oil","displayPrecision":3},
+            {"name":"USB10Y_USD","type":"CFD","displayName":"US 10Y T-Bond","displayPrecision":3}]});
+        let s = parse_instruments(&v).unwrap();
+        let ids: Vec<&str> = s.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "OANDA:EURUSD",
+                "OANDA:USDJPY",
+                "OANDA:XAUUSD",
+                "OANDA:SPX500USD",
+                "OANDA:BTCUSD",
+                "OANDA:EOSUSD",
+                "OANDA:BCOUSD",
+                "OANDA:USB10YUSD"
+            ]
+        );
+        assert_eq!(
+            (s[0].kind, &s[0].currency[..], s[0].tick_size, &s[0].description[..]),
+            (AssetKind::Forex, "USD", 0.00001, "EUR / USD")
+        );
+        assert_eq!(s[1].tick_size, 0.001, "yen pairs");
+        assert_eq!((s[2].kind, s[2].tick_size), (AssetKind::Commodity, 0.001));
+        assert_eq!(s[3].kind, AssetKind::Index);
+        assert_eq!((s[4].kind, s[4].tick_size), (AssetKind::Crypto, 0.1));
+        assert_eq!(s[5].kind, AssetKind::Crypto, "a coin feeds::COINS lacks");
+        assert_eq!(s[6].kind, AssetKind::Commodity);
+        assert_eq!((s[7].kind, &s[7].currency[..]), (AssetKind::Index, "USD"));
+        assert!(parse_instruments(&serde_json::json!({"errorMessage":"Insufficient authorization"})).is_err());
     }
 }

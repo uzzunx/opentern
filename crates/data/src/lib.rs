@@ -4,10 +4,12 @@
 
 pub mod alpaca;
 pub mod binance;
+pub mod bitfinex;
 pub mod book;
 pub mod builder;
 pub mod bybit;
 pub mod cache;
+pub mod check;
 pub mod coinbase;
 pub mod creds;
 pub mod demo;
@@ -17,14 +19,19 @@ pub mod feeds;
 pub mod fundamentals;
 #[cfg(test)]
 mod fuzz;
+pub mod gemini;
 pub mod hub;
 pub mod hyperliquid;
 pub mod ibkr;
 pub mod kraken;
+mod limits;
+mod lists;
 pub mod nyfed;
 pub mod oanda;
+pub mod oi;
 pub mod okx;
 pub mod overview;
+mod pricefeed;
 pub mod provider;
 pub mod resample;
 pub mod upstox;

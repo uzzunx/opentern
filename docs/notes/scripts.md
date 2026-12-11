@@ -14,6 +14,15 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
 - Python runs re-trigger on new data at most twice a second, immediately on new
   inputs. The worker polls the file's mtime every second (the `notify`
   crate is only used for the Python notice, `pywatch.rs`).
+- **A Python script can't hang** (issue #59): replies are read on a thread of
+  their own, and a request still unanswered after `python::PATIENCE` (3 min, generous for old computers)
+  kills the process with a plain error. That run (same inputs) or a stuck
+  load isn't tried again until the file changes, or every tick would wait
+  that long again. An edit or removing the script stops a run at once, and
+  `_runner.py` reads stdin on a thread that `os._exit`s when the pipe
+  closes, so the process ends with the app even mid-loop. Luau's `pcall`
+  can't swallow the per-bar timeout: the interrupt fires again at the next
+  check outside it (checked for #59).
 - Verified: the SDK's RSI (pure Python) equals the Rust built-in RSI bar for bar on the
   demo chart (`drive::tests::python_script_…`).
 - **Windows:** `python::interpreter` tries `python` before `python3` (python.org's
@@ -21,6 +30,21 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
   stand-in in `WindowsApps`, which opens a console and waits, hanging the tests), and
   every Python process starts with `CREATE_NO_WINDOW` (`python::hidden`): the app has
   no console, so Windows would give each one a window. `OPENTERN_PYTHON` still wins.
+
+## Calls in loops
+
+A loop runs the same call site several times on one bar; Pine treats it like a
+series, where only the bar's last value carries on. `G::loops` counts the loops
+being run, and inside one every stateful native (all but `math.random`, whose
+numbers must differ) goes through `natives::again`: its state is
+`Ta::Again(bar, start, now)`, and each pass starts from `start`, the state the
+bar began with. That covers fixed lengths, functions called in a loop and
+`while` loops (tests `calls_in_a_loop_*`, `a_loop_keeps_the_last_pass_of_each_bar`).
+Outside loops nothing is cloned.
+
+Dynamic-length window replay (PR #47) also records the last source input once
+per closed bar (`bar_no`), not once per call, and rebuilds on a same-bar repeat
+(tests `window_replay_*`).
 
 ## Phase 6 (done): Pine v1
 - Pine steps 1–2: v5/v6 syntax incl. `var`/`varip`, tuples, functions, `if`/`switch`
@@ -86,8 +110,20 @@ keep their original pane.
 - **Gradient fills** put their top and bottom values into two hidden plots
   (`display.none`) whose colours are the per-bar top and bottom colours;
   `FillSpec::gradient` points at them and the chart draws strips between.
-- **Not done:** `indicator(scale=…)` (no left or no-scale mode yet) and
-  `behind_chart`/`explicit_plot_zorder` (draw order to check against TradingView).
+- **Not done:** `indicator(scale=…)` (no left or no-scale mode yet).
+- **Draw order** (issue #51, Dec 2026, from TradingView's "Visuals" page): a
+  script's visuals on the price pane go behind the bars (`behind_chart`, true
+  by default, built-ins included; the maintainer chose TradingView's default)
+  unless it sets `behind_chart = false`. Within a study: fills, plots, then
+  hlines, then its drawings; `explicit_plot_zorder = true` draws plots,
+  fills and hlines in the order the script makes them (`compile::Layer`,
+  recorded at each push; `PineStudy::draw_order`, read by `chart/ui.rs`).
+- **`fill_orders_on_standard_ohlc`** (issue #51): on a Heikin Ashi chart the
+  chart lends each study run the bars as they traded (`Instance::set_real`,
+  `Ctx::real`; set, run, set None, so a tick never copies them), and the
+  runtime hands those to the broker instead of the chart's.
+- **JS and Luau** clear a linked `input.source` that has no value this bar,
+  so `bar[name]` reads undefined / nil, not the last bar's number (#51).
 - **Constant ternaries** still fold at compile time; `Cx::dropped_series` remembers
   that a series branch was dropped, so `offset = true ? 0 : bar_index` stays an error.
 
@@ -97,9 +133,16 @@ keep their original pane.
   `method`, `for [i, x] in`, `enum` + `input.enum` (a member's value is its title, which
   is what `str.tostring` and the input dropdown show). Method calls bind named arguments
   at run time against whichever method the receiver picks (`order_args` in `run.rs`).
+  Every call, compiled or picked at run time, binds through `args::bind`: too many
+  arguments, an unknown name or a parameter given twice is an error, as on TradingView.
 - Drawing objects: `label`/`line`/`box`/`table`/`linefill`/`polyline` with their
   setters/getters/`copy`/`delete`/`all`, `chart.point.*` and the point overloads of
-  `*.new`; `max_labels_count` etc. drop the oldest. Types live in
+  `*.new`; `max_labels_count` etc. drop the oldest. The point versions of
+  `label.new`/`line.new`/`box.new` (`natives::point_names`) are picked when compiling
+  if a point is named or the first argument's type is `chart.point`, and bound to their
+  own parameters (laid out as `POINTS_LAID_OUT`). When the compiler can't tell (a point
+  from a function), it passes the number of positional arguments after the mask, and
+  `draw::with_points` moves only those past the coordinates once it meets a point. Types live in
   `opentern_series::drawings`; any `Study` can return them via `Study::drawings()` and
   `Instance::drawings` holds the forming bar's set. The chart paints them above the
   study's plots (`app/src/chart/scripted.rs`: bubbles and marker styles, extend, arrows,
@@ -249,7 +292,7 @@ keep their original pane.
   `PineStudy::drawings` maps `xloc.bar_time` back. Never use `bar.time` for dates.
 - Windows with a series length replay their inputs (`ta::replay`); built-ins with
   a `length` are marked `.window()`.
-- Not simulated: `use_bar_magnifier` (says so in the script's log), `request.*` other than `security` and `ticker.*` other than
+- Not simulated: `request.*` other than `security` and `ticker.*` other than
   Heikin Ashi (plain errors). `calc_on_order_fills` is simulated
   (`docs/notes/strategies.md`).
 - `survey` (ignored, `PINE_DIR`, `PINE_ON=us|nse`) runs a folder of other people's
@@ -332,3 +375,25 @@ When adding a script, place confirmed coordinates on the main chart before
 the confirmation dialog. Reset points places all coordinates in declaration
 order and applies them together at the end. Esc discards a reset, and closing
 its prompt suspends it until Reset points is picked again.
+
+## Editor completions and the Pine debugger (Dec 2026)
+- **Completions** (`complete.rs`): a word of two letters (or a namespace and
+  its dot; Ctrl+Space for one) opens a list under it: the file's own names
+  first, then the language's. Pine's are `opentern_pine::completions()`
+  (every native with its parameters, the bar's values, variables, common
+  constants; `completions_are_real` compiles each value). Luau, JS and TS
+  share the documented API (`in_process_api`); Python gets keywords. Quiet in
+  comments and strings. ↑ ↓, Enter or Tab, Esc (handled before the focus
+  check: egui drops focus on Esc before widgets run). Focus is read from
+  egui's memory: a `Response`'s `has_focus` is also false while the OS
+  window isn't focused.
+- **Debugger** (`debugger.rs`): the bug button runs the open script (as
+  typed) over the chart's bars on its own thread, stepping an `Instance` one
+  bar at a time (`update_with_last` on a growing slice) and reading
+  `PineStudy::values()` from `latest_state()` after each (the newest 20,000
+  bars kept). `Program::vars` comes from the compiler's `root_slots`
+  (top-level variables; not those inside `if`/`for` or functions). The Debug
+  tab steps the bar or follows the chart's crosshair; the bar shown is
+  marked through `ChartUi::sync_cross` (cleared once the tab is off screen).
+  A run is stale when the chart's symbol, interval or first bar changed.
+

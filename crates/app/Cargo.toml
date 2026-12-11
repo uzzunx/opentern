@@ -25,13 +25,13 @@ jiff = "0.2.37"
 lettre = { version = "0.11.23", default-features = false, features = ["smtp-transport", "builder", "rustls-tls", "hostname"] }
 notify = "9.0.0"
 notify-rust = "4"
-opentern-core = { version = "0.3.16", path = "../core" }
-opentern-data = { version = "0.3.16", path = "../data" }
-opentern-engine = { version = "0.3.16", path = "../engine" }
-opentern-i18n-macros = { version = "0.3.16", path = "../i18n-macros" }
-opentern-pine = { version = "0.3.16", path = "../pine" }
-opentern-script = { version = "0.3.16", path = "../script" }
-opentern-series = { version = "0.3.16", path = "../series" }
+opentern-core = { version = "0.3.21", path = "../core" }
+opentern-data = { version = "0.3.21", path = "../data" }
+opentern-engine = { version = "0.3.21", path = "../engine" }
+opentern-i18n-macros = { version = "0.3.21", path = "../i18n-macros" }
+opentern-pine = { version = "0.3.21", path = "../pine" }
+opentern-script = { version = "0.3.21", path = "../script" }
+opentern-series = { version = "0.3.21", path = "../series" }
 # Fonts on the computer, as fallbacks for scripts the bundled ones lack
 # (sysfonts.rs); mapped, not read, so only glyphs drawn cost memory.
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
@@ -57,11 +57,27 @@ arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard = "3.6.1"
 
+# macOS: alert notifications sent in Opentern's name that say when they're
+# clicked or cleared (notify-rust uses it underneath without either), and the
+# run loop the background helper keeps turning for them. Both already in the
+# tree.
+[target.'cfg(target_os = "macos")'.dependencies]
+mac-notification-sys = "0.6.15"
+objc2 = "0.6.4"
+raw-window-handle = "0.6.2"
+core-foundation-sys = "0.8.7"
+
 # Windows: glow (OpenGL) first, with wgpu (Direct3D 12, including its software
 # rasterizer) as the fallback for machines without a usable OpenGL driver.
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.36.2", default-features = false, features = ["glow", "wgpu", "default_fonts", "persistence"] }
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Media_Audio", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
+# The window handle eframe doesn't hand to the app, for `win.rs` (already in
+# the tree through eframe, so this is free).
+raw-window-handle = "0.6.2"
+# Alert notifications that say when they're cleared (to stop the sound);
+# notify-rust uses it underneath but doesn't pass that on.
+tauri-winrt-notification = "0.7.3"
 
 # The exe's icon and version info (build.rs).
 [target.'cfg(windows)'.build-dependencies]

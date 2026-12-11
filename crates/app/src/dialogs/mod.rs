@@ -2,12 +2,13 @@
 //! (Inputs / Style / Visibility), Chart settings, and naming a template.
 
 use crate::i18n::{tr, trf};
-mod alert;
+pub(crate) mod alert;
 mod chart_settings;
 pub mod color;
 mod indicators;
 pub mod paper_account;
 pub mod providers;
+pub mod proxy;
 pub mod strategy_props;
 pub(crate) mod study;
 mod study_inputs;
@@ -152,6 +153,43 @@ pub fn sheen(ui: &Ui, t: &Theme, slots: &[egui::layers::ShapeIdx], frame: egui::
     }
 }
 
+/// The big dialogs' card: elevated, rounded, with a firm border.
+pub(crate) fn dialog_frame(t: &Theme) -> egui::Frame {
+    egui::Frame::new()
+        .fill(t.popup())
+        .stroke(border_stroke(t))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(Margin::same(MARGIN))
+        .shadow(egui::Shadow {
+            offset: [0, 24],
+            blur: 64,
+            spread: 0,
+            color: t.shadow(),
+        })
+}
+
+/// The glow and the border over it, once a dialog's content is drawn (the
+/// slots from [`sheen_slots`]).
+pub(crate) fn finish_sheen(ui: &Ui, t: &Theme, slots: &[egui::layers::ShapeIdx]) {
+    // Inside the border: the frame's corner less its stroke.
+    let fill = ui.min_rect().expand(MARGIN as f32);
+    sheen(ui, t, &slots[..slots.len() - 1], fill, 15);
+    // The border once more over the glow (as egui draws it: inside the
+    // frame's outer edge), so the glow's corners can never cover it, at
+    // any screen scale.
+    let border = border_stroke(t);
+    ui.painter().set(
+        slots[slots.len() - 1],
+        egui::Shape::Rect(egui::epaint::RectShape::new(
+            fill.expand(border.width),
+            CornerRadius::same(16),
+            egui::Color32::TRANSPARENT,
+            border,
+            egui::StrokeKind::Inside,
+        )),
+    );
+}
+
 /// Places for [`sheen`]'s bands, behind what's drawn next.
 pub fn sheen_slots(ui: &Ui) -> Vec<egui::layers::ShapeIdx> {
     // 24 bands, then the border drawn again over them.
@@ -178,19 +216,7 @@ impl App {
         let t = self.t();
         let resp = egui::Modal::new(Id::new("modal"))
             .backdrop_color(egui::Color32::from_black_alpha(if t.dark { 150 } else { 70 }))
-            .frame(
-                egui::Frame::new()
-                    .fill(t.popup())
-                    .stroke(border_stroke(&t))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::same(MARGIN))
-                    .shadow(egui::Shadow {
-                        offset: [0, 24],
-                        blur: 64,
-                        spread: 0,
-                        color: t.shadow(),
-                    }),
-            )
+            .frame(dialog_frame(&t))
             .show(ctx, |ui| {
                 let slots = sheen_slots(ui);
                 let done = match &mut modal {
@@ -218,23 +244,7 @@ impl App {
                         }
                     }
                 };
-                // Inside the border: the frame's corner less its stroke.
-                let fill = ui.min_rect().expand(MARGIN as f32);
-                sheen(ui, &t, &slots[..slots.len() - 1], fill, 15);
-                // The border once more over the glow (as egui draws it:
-                // inside the frame's outer edge), so the glow's corners can
-                // never cover it, at any screen scale.
-                let border = border_stroke(&t);
-                ui.painter().set(
-                    slots[slots.len() - 1],
-                    egui::Shape::Rect(egui::epaint::RectShape::new(
-                        fill.expand(border.width),
-                        CornerRadius::same(16),
-                        egui::Color32::TRANSPARENT,
-                        border,
-                        egui::StrokeKind::Inside,
-                    )),
-                );
+                finish_sheen(ui, &t, &slots);
                 done
             });
         let done = matches!(resp.inner, Done::Close);
@@ -422,17 +432,6 @@ pub fn section_beta(ui: &mut Ui, t: &Theme, title: &str) {
                 "Not yet tried with a real account. Compare its prices with another source before relying on them.",
             ));
     });
-    ui.add_space(2.0);
-}
-
-/// A heading like the providers' (small capitals), without the Beta tag.
-pub fn section_caps(ui: &mut Ui, t: &Theme, title: &str) {
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new(title.to_uppercase())
-            .font(theme::semibold(11.0))
-            .color(t.text3),
-    );
     ui.add_space(2.0);
 }
 

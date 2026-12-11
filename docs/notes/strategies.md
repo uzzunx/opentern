@@ -85,8 +85,9 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
   Entry arrows follow the new side, and closing fills are magenta in either direction.
   A reversal shows one entry arrow for the total transacted quantity. The broker keeps
   both fills and records their relationship on the opening fill.
-  Strategy settings → Style saves **Trades on chart**, **Signal labels**, and **Quantity**
-  per script. Labels show the order's comment or ID and the signed quantity on separate
+  Strategy settings → Style saves **Trades on chart**, **Signal labels**, **Quantity**,
+  **Trade links** and **Position average price** per script (issue #68; the last two hide
+  the dashed entry → exit lines and the open position's average-price line). Labels show the order's comment or ID and the signed quantity on separate
   rows when zoom allows. The style controls affect execution marks.
 - Paper trading: `opentern_engine::paper::Account` (market/limit/stop/stop-limit/
   trailing, brackets as OCO, netting, commission), fed by the chart's last bar or quotes
@@ -101,7 +102,10 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
   `paper-account`). The engine (`paper.rs` module doc): slippage on market/
   stop/trailing fills; buying power = (equity − margin) × leverage, orders
   past it refused (triggered ones cancelled with a note in
-  `Account::notices`, which the app shows); margin call below
+  `Account::notices`, which the app shows; an order that flips a position
+  is checked like any opening, issue #52); a trailing stop's brackets are
+  checked against where it triggers from the price now (`best` is set
+  first; the ticket's defaults use the same point); margin call below
   `MAINTENANCE` (50%) of margin in use. Account currency: positions carry
   their symbol's currency (`App::currency_of`, else `expr::guess_currency`);
   `feed_rates` puts `FX:<CCY><ACCT>` quotes into `Account::fx` (stablecoins
@@ -189,7 +193,32 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
     ask (reported as "Coinbase looks broken"). The book itself was right:
     `coinbase_book_matches_rest` (live, ignored) checks it against
     Coinbase's REST book every 20 s.
+  - **OKX perpetuals** have a book (Dec 2026): contracts × the
+    instrument's `ctVal` (`venues::Okx::swap`).
+  - **Bitfinex and Gemini** (Dec 2026; rules at the top of `venues.rs`):
+    Bitfinex's top 250 levels with its CRC32 checksum (numbers as
+    JavaScript writes them, `js_number`), aggressor from the trade amount's
+    sign; Gemini's whole book, no sequence or checksum, so a crossed book
+    restarts it. 60 s live: 0 resyncs; trades that fit the book: Bitfinex
+    all, Gemini ~76%.
   - The agent reads it with `order_flow` (`docs/notes/agents.md`).
+
+- **Bar magnifier** (`use_bar_magnifier`, issue #51, Dec 2026; or Properties →
+  Bar magnifier): finished historical bars fill along the chart symbol's
+  lower-timeframe bars inside them, each one open → nearer extreme → other →
+  close (`Broker::intrabar_path`, `open_bar_on`, `begin_fill_bar_on`; the
+  fill-on-every-order path takes any number of vertices). The lower timeframe
+  is TradingView's table (`magnifier_tf`: 1W+ → 1D, 3D → 4h, 1D → 1h, 4h →
+  30m, 1h → 10m, 30 → 5, 15 → 2, 10 → 1, 5 → 30S, 1 → 10S, 30S → 5S; none
+  below). The runtime asks for it as a `request.security` feed of
+  `syminfo.tickerid` (`G::magnified`); until it's in, and for any bar it
+  doesn't cover end to end, the usual guess (TradingView does the same).
+  Feeds below the chart's timeframe may be 200,000 bars (TradingView's cap;
+  `feeds::bars_needed`), and `Request::Fetch` takes up to 200,000 base bars
+  (`FETCH_MAX_BASE`; refreshes fetch only the newest). Not on the forming
+  bar, a script on a timeframe of its own, or a Heikin Ashi chart unless it
+  fills on real prices. Sub-minute timeframes come only where a provider has
+  them (Binance's 1s); elsewhere 1-minute charts keep the guess.
 
 ## Phase 12 (done): quant tools
 - **Strategy Lab** bottom tab (`app/src/lab.rs`) on the strategy picked in the

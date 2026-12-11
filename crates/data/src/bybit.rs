@@ -3,11 +3,11 @@
 //! symbol lists. No key needed. Perpetuals are `BYBIT:BTCUSDT.P`.
 
 use crate::provider::{self, Error, Live, Provider, Result, num};
-use opentern_core::{AssetKind, Bar, Symbol, Timeframe, Unit};
+use opentern_core::{AssetKind, Bar, Follows, Symbol, Timeframe, Unit};
 use std::time::Duration;
 
 const REST: &str = "https://api.bybit.com";
-const WS_HOST: &str = "stream.bybit.com";
+pub(crate) const WS_HOST: &str = "stream.bybit.com";
 const PAGE: usize = 1000;
 
 pub struct Bybit {
@@ -26,7 +26,7 @@ impl Default for Bybit {
 }
 
 /// "BYBIT:BTCUSDT.P" → "BTCUSDT".
-fn pair(sym: &Symbol) -> &str {
+pub(crate) fn pair(sym: &Symbol) -> &str {
     let t = sym.ticker();
     t.strip_suffix(".P").unwrap_or(t)
 }
@@ -68,6 +68,7 @@ pub(crate) fn parse_klines(v: &serde_json::Value) -> Result<Vec<Bar>> {
                 high: num(r.get(2)?)?,
                 low: num(r.get(3)?)?,
                 close: num(r.get(4)?)?,
+                quote_volume: r.get(6).and_then(num),
                 volume: num(r.get(5)?)?,
             })
         })
@@ -91,6 +92,7 @@ pub(crate) fn parse_ws(v: &serde_json::Value) -> Vec<Bar> {
                         high: num(&k["high"])?,
                         low: num(&k["low"])?,
                         close: num(&k["close"])?,
+                        quote_volume: num(&k["turnover"]),
                         volume: num(&k["volume"])?,
                     })
                 })
@@ -133,9 +135,15 @@ impl Bybit {
             .filter_map(|s| {
                 let t = s["symbol"].as_str()?;
                 let (base, quote) = (s["baseCoin"].as_str()?, s["quoteCoin"].as_str()?);
+                let follows = match s["symbolType"].as_str() {
+                    Some("stock" | "ETF") => Some(Follows::Stock),
+                    Some("commodity") => Some(Follows::Commodity),
+                    Some("forex") => Some(Follows::Forex),
+                    _ => None,
+                };
                 Some(Symbol {
                     id: format!("BYBIT:{t}.P"),
-                    description: format!("{base} / {quote} Perpetual"),
+                    description: opentern_core::perp_description(base, quote, follows),
                     kind: AssetKind::Crypto,
                     currency: quote.into(),
                     tick_size: num(&s["priceFilter"]["tickSize"]).filter(|x| *x > 0.0).unwrap_or(0.01),

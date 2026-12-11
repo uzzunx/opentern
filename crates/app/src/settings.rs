@@ -1,7 +1,7 @@
 //! Settings: a page that takes the chart area (☰ or the gear opens it,
 //! Esc or × closes it), with its categories down the left: General
 //! (folders, theme, symbol logos), Chart, Data providers, Keyboard
-//! shortcuts, Export and import, and About.
+//! shortcuts, Notifications (`notify_page.rs`), Export and import, and About.
 
 use crate::app::App;
 use crate::dialogs::ChartSettings;
@@ -19,17 +19,19 @@ pub enum Cat {
     Drawings,
     Providers,
     Shortcuts,
+    Notifications,
     Transfer,
     About,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 7] = [
+    pub const ALL: [Cat; 8] = [
         Cat::General,
         Cat::Chart,
         Cat::Drawings,
         Cat::Providers,
         Cat::Shortcuts,
+        Cat::Notifications,
         Cat::Transfer,
         Cat::About,
     ];
@@ -41,6 +43,7 @@ impl Cat {
             Cat::Drawings => nt!("Drawings"),
             Cat::Providers => nt!("Data providers"),
             Cat::Shortcuts => nt!("Keyboard shortcuts"),
+            Cat::Notifications => nt!("Notifications"),
             Cat::Transfer => nt!("Export and import"),
             Cat::About => nt!("About"),
         }
@@ -53,6 +56,7 @@ impl Cat {
             Cat::Drawings => ph::PENCIL_SIMPLE_LINE,
             Cat::Providers => ph::DATABASE,
             Cat::Shortcuts => ph::KEYBOARD,
+            Cat::Notifications => ph::BELL_SIMPLE,
             Cat::Transfer => ph::ARROWS_LEFT_RIGHT,
             Cat::About => ph::INFO,
         }
@@ -108,7 +112,10 @@ impl Folders {
 }
 
 /// Opens the system's folder picker without blocking the UI.
-fn pick_folder(title: &str, start: &std::path::Path) -> crossbeam_channel::Receiver<Option<std::path::PathBuf>> {
+pub(crate) fn pick_folder(
+    title: &str,
+    start: &std::path::Path,
+) -> crossbeam_channel::Receiver<Option<std::path::PathBuf>> {
     let (tx, rx) = crossbeam_channel::bounded(1);
     // Made here (some platforms need the UI thread), awaited on another.
     let fut = rfd::AsyncFileDialog::new()
@@ -121,12 +128,113 @@ fn pick_folder(title: &str, start: &std::path::Path) -> crossbeam_channel::Recei
     rx
 }
 
+/// What was pressed on a [`folder_card`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FolderPress {
+    Change,
+    Open,
+    /// Back to the default (shown only when `reset` is asked for).
+    Reset,
+}
+
+/// A folder as a card: its icon, name and path, with Change, Open folder
+/// and (with `reset`) Use the default folder.
+pub(crate) fn folder_card(
+    ui: &mut Ui,
+    t: &Theme,
+    icon: &str,
+    name: &str,
+    dir: &std::path::Path,
+    key: &str,
+    reset: bool,
+) -> Option<FolderPress> {
+    let h = 56.0;
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(10), t.card);
+    p.rect_stroke(
+        r,
+        CornerRadius::same(10),
+        Stroke::new(1.0, t.border.gamma_multiply(0.7)),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        pos2(r.left() + 18.0, r.center().y),
+        Align2::LEFT_CENTER,
+        icon,
+        theme::regular(17.0),
+        t.text2,
+    );
+    // Buttons on the right first; the path gets what's left.
+    let mut right = r.right() - 10.0;
+    let mut buttons = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(r.shrink2(vec2(10.0, 0.0)))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    buttons.spacing_mut().item_spacing.x = 4.0;
+    let mut press = None;
+    if crate::widgets::secondary(&mut buttons, trc("button", "Change")).clicked() {
+        press = Some(FolderPress::Change);
+    }
+    if crate::widgets::tool_button(&mut buttons, t, ph::FOLDER_OPEN, tr("Open folder"), false, 30.0).clicked() {
+        press = Some(FolderPress::Open);
+    }
+    if reset
+        && crate::widgets::tool_button(
+            &mut buttons,
+            t,
+            ph::ARROW_COUNTER_CLOCKWISE,
+            tr("Use the default folder"),
+            false,
+            30.0,
+        )
+        .clicked()
+    {
+        press = Some(FolderPress::Reset);
+    }
+    right = right.min(buttons.min_rect().left() - 12.0);
+    let text_l = r.left() + 46.0;
+    let p = ui.painter().with_clip_rect(Rect::from_min_max(
+        pos2(text_l, r.top()),
+        pos2(right.max(text_l), r.bottom()),
+    ));
+    p.text(
+        pos2(text_l, r.center().y - 9.0),
+        Align2::LEFT_CENTER,
+        name,
+        theme::medium(13.5),
+        t.text,
+    );
+    let path = shorten_home(dir);
+    let galley = ui.painter().layout_no_wrap(path.clone(), theme::regular(12.0), t.text3);
+    let room = right - text_l;
+    let shown = if galley.size().x > room {
+        elide_middle(ui, &path, room)
+    } else {
+        path.clone()
+    };
+    p.text(
+        pos2(text_l, r.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        shown,
+        theme::regular(12.0),
+        t.text3,
+    );
+    let hit = Rect::from_min_max(pos2(text_l, r.top()), pos2(right.max(text_l), r.bottom()));
+    ui.interact(hit, ui.id().with(("folder", key)), Sense::hover())
+        .on_hover_text(dir.to_string_lossy());
+    press
+}
+
 pub struct SettingsPage {
     pub cat: Cat,
     providers: Option<Providers>,
+    proxy: Option<crate::dialogs::proxy::ProxyForm>,
     chart: Option<ChartSettings>,
     /// Its flows stop when Settings closes.
     pub(crate) transfer: Option<crate::transfer::Transfer>,
+    notify: Option<crate::notify_page::NotifyPage>,
     /// The shortcut waiting for its new keys.
     pub(crate) recording: Option<crate::keys::Action>,
 }
@@ -136,8 +244,10 @@ impl SettingsPage {
         SettingsPage {
             cat,
             providers: None,
+            proxy: None,
             chart: None,
             transfer: None,
+            notify: None,
             recording: None,
         }
     }
@@ -251,7 +361,12 @@ impl App {
             let w = (ui.available_width() - 14.0).min(720.0);
             ui.set_max_width(w);
             match page.cat {
-                Cat::General => self.general(ui, t),
+                Cat::General => {
+                    let proxy = page
+                        .proxy
+                        .get_or_insert_with(|| crate::dialogs::proxy::ProxyForm::new(self));
+                    self.general(ui, t, proxy)
+                }
                 Cat::Chart => page
                     .chart
                     .get_or_insert_with(|| ChartSettings::new(self))
@@ -262,6 +377,14 @@ impl App {
                     .page(ui, self, t),
                 Cat::Drawings => self.drawings_page(ui, t),
                 Cat::Shortcuts => self.shortcuts_page(ui, t, &mut page.recording),
+                Cat::Notifications => {
+                    let mut n = page
+                        .notify
+                        .take()
+                        .unwrap_or_else(|| crate::notify_page::NotifyPage::new(self));
+                    self.notifications_page(ui, t, &mut n);
+                    page.notify = Some(n);
+                }
                 Cat::Transfer => page
                     .transfer
                     .get_or_insert_with(|| crate::transfer::Transfer::new(self))
@@ -278,7 +401,7 @@ impl App {
         }
     }
 
-    fn general(&mut self, ui: &mut Ui, t: &Theme) {
+    fn general(&mut self, ui: &mut Ui, t: &Theme, proxy: &mut crate::dialogs::proxy::ProxyForm) {
         self.poll_folder_pick();
         crate::dialogs::section(ui, t, tr("Language"));
         ui.add_space(4.0);
@@ -300,19 +423,89 @@ impl App {
         ui.add_space(4.0);
         self.number_settings(ui, t);
         ui.add_space(22.0);
+        crate::dialogs::section(ui, t, tr("Up/down colours"));
+        ui.add_space(4.0);
+        self.direction_settings(ui, t);
+        ui.add_space(22.0);
         crate::dialogs::section(ui, t, tr("Price cache"));
         ui.add_space(4.0);
         self.cache_settings(ui, t);
         ui.add_space(22.0);
-        crate::dialogs::section(ui, t, tr("Alerts"));
+        crate::dialogs::section(ui, t, tr("Proxy"));
         ui.add_space(4.0);
-        self.alert_settings(ui, t);
+        proxy.show(ui, self, t);
+        if !cfg!(target_os = "macos") {
+            ui.add_space(22.0);
+            crate::dialogs::section(ui, t, tr("Window"));
+            ui.add_space(4.0);
+            self.window_settings(ui, t);
+        }
+        ui.add_space(22.0);
+        crate::dialogs::section(ui, t, tr("Startup"));
+        ui.add_space(4.0);
+        self.startup_settings(ui, t);
+    }
+
+    /// The system's title bar instead of ours (`titlebar.rs`), on this
+    /// computer: for tiling desktops, or anyone who likes it better. It
+    /// switches at once.
+    fn window_settings(&mut self, ui: &mut Ui, t: &Theme) {
+        let was = !self.own_titlebar;
+        let mut on = was;
+        crate::widgets::checkbox(ui, &mut on, tr("Use the system's title bar"));
+        let err_id = egui::Id::new("title-bar-error");
+        if on != was {
+            match crate::titlebar::set_system_wanted(on) {
+                Ok(()) => {
+                    self.own_titlebar = !on;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(on));
+                    ui.data_mut(|d| {
+                        d.remove::<String>(err_id);
+                    });
+                }
+                Err(e) => {
+                    ui.data_mut(|d| d.insert_temp(err_id, msg!("Couldn't save the title bar setting: {e}")));
+                }
+            }
+        }
+        if let Some(e) = ui.data(|d| d.get_temp::<String>(err_id)) {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(trm(&e)).font(theme::regular(12.5)).color(t.text2));
+        }
+    }
+
+    /// Opens Opentern's window when the user logs in (issue #43).
+    fn startup_settings(&mut self, ui: &mut Ui, t: &Theme) {
+        use crate::daemon::{Login, OPEN_AT_LOGIN};
+        let was = self.store.value(OPEN_AT_LOGIN).as_deref() == Some("on");
+        let mut on = was;
+        crate::widgets::checkbox(ui, &mut on, tr("Open Opentern automatically when your computer starts"));
+        let err_id = egui::Id::new("open-at-login-error");
+        if on != was {
+            let dir = self.store.dir().to_path_buf();
+            let separate = dir != opentern_core::data_dir();
+            match crate::daemon::set_login(Login::App, &dir, separate, on) {
+                Ok(()) => {
+                    let _ = self.store.set_value(OPEN_AT_LOGIN, if on { "on" } else { "off" });
+                    ui.data_mut(|d| d.remove::<String>(err_id));
+                }
+                Err(e) => {
+                    ui.data_mut(|d| {
+                        d.insert_temp(err_id, msg!("Couldn't set Opentern to start at login: {e}"));
+                    });
+                }
+            }
+        }
+        if let Some(e) = ui.data(|d| d.get_temp::<String>(err_id)) {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(trm(&e)).font(theme::regular(12.5)).color(t.text2));
+        }
     }
 
     /// What happens to alerts when Opentern is closed: one plain choice
     /// (pause them; keep checking them; keep checking them, also after a
     /// restart), instead of two linked checkboxes.
-    fn alert_settings(&mut self, ui: &mut Ui, t: &Theme) {
+    pub(crate) fn alert_settings(&mut self, ui: &mut Ui, t: &Theme) {
         use crate::daemon::{AT_LOGIN, BACKGROUND};
         let background = crate::daemon::background_on(&self.store);
         let at_login = self.store.value(AT_LOGIN).as_deref() == Some("on");
@@ -322,8 +515,6 @@ impl App {
             (true, true) => 2,
         };
         let mut pick = was;
-        ui.label(egui::RichText::new(tr("When Opentern is closed")).color(t.text2));
-        ui.add_space(4.0);
         let choices: [(u8, &str, &str); 3] = [
             (0, nt!("Pause alerts"), nt!("Alerts only fire while Opentern is open.")),
             (
@@ -336,7 +527,7 @@ impl App {
             ),
             (
                 2,
-                nt!("Keep checking, even after a restart"),
+                nt!("Keep checking, even after your computer restarts"),
                 nt!(
                     "The same, and it also starts when you log in to your computer, so alerts keep \
                  working after a restart."
@@ -414,88 +605,22 @@ impl App {
             Folder::Scripts => self.folders.scripts.is_some(),
             Folder::Snapshots => self.folders.snapshots.is_some(),
         };
-        let h = 56.0;
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(r, CornerRadius::same(10), t.card);
-        p.rect_stroke(
-            r,
-            CornerRadius::same(10),
-            Stroke::new(1.0, t.border.gamma_multiply(0.7)),
-            egui::StrokeKind::Inside,
-        );
-        p.text(
-            pos2(r.left() + 18.0, r.center().y),
-            Align2::LEFT_CENTER,
-            icon,
-            theme::regular(17.0),
-            t.text2,
-        );
-        // Buttons on the right first; the path gets what's left.
-        let mut right = r.right() - 10.0;
-        let mut buttons = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(r.shrink2(vec2(10.0, 0.0)))
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        );
-        buttons.spacing_mut().item_spacing.x = 4.0;
-        if crate::widgets::secondary(&mut buttons, trc("button", "Change")).clicked() && self.folders.picking.is_none()
-        {
-            let _ = std::fs::create_dir_all(&dir);
-            let title = match f {
-                Folder::Scripts => tr("Choose a scripts folder"),
-                Folder::Snapshots => tr("Choose a snapshots folder"),
-            };
-            self.folders.picking = Some((f, pick_folder(title, &dir)));
+        match folder_card(ui, t, icon, tr(name), &dir, f.key(), custom) {
+            Some(FolderPress::Change) if self.folders.picking.is_none() => {
+                let _ = std::fs::create_dir_all(&dir);
+                let title = match f {
+                    Folder::Scripts => tr("Choose a scripts folder"),
+                    Folder::Snapshots => tr("Choose a snapshots folder"),
+                };
+                self.folders.picking = Some((f, pick_folder(title, &dir)));
+            }
+            Some(FolderPress::Open) => {
+                let _ = std::fs::create_dir_all(&dir);
+                crate::app::open_path(&dir.join("."));
+            }
+            Some(FolderPress::Reset) => self.set_folder(f, None),
+            _ => {}
         }
-        if crate::widgets::tool_button(&mut buttons, t, ph::FOLDER_OPEN, tr("Open folder"), false, 30.0).clicked() {
-            let _ = std::fs::create_dir_all(&dir);
-            crate::app::open_path(&dir.join("."));
-        }
-        if custom
-            && crate::widgets::tool_button(
-                &mut buttons,
-                t,
-                ph::ARROW_COUNTER_CLOCKWISE,
-                tr("Use the default folder"),
-                false,
-                30.0,
-            )
-            .clicked()
-        {
-            self.set_folder(f, None);
-        }
-        right = right.min(buttons.min_rect().left() - 12.0);
-        let text_l = r.left() + 46.0;
-        let p = ui.painter().with_clip_rect(Rect::from_min_max(
-            pos2(text_l, r.top()),
-            pos2(right.max(text_l), r.bottom()),
-        ));
-        p.text(
-            pos2(text_l, r.center().y - 9.0),
-            Align2::LEFT_CENTER,
-            tr(name),
-            theme::medium(13.5),
-            t.text,
-        );
-        let path = shorten_home(&dir);
-        let galley = ui.painter().layout_no_wrap(path.clone(), theme::regular(12.0), t.text3);
-        let room = right - text_l;
-        let shown = if galley.size().x > room {
-            elide_middle(ui, &path, room)
-        } else {
-            path.clone()
-        };
-        p.text(
-            pos2(text_l, r.center().y + 10.0),
-            Align2::LEFT_CENTER,
-            shown,
-            theme::regular(12.0),
-            t.text3,
-        );
-        let hit = Rect::from_min_max(pos2(text_l, r.top()), pos2(right.max(text_l), r.bottom()));
-        ui.interact(hit, ui.id().with(("folder", f.key())), Sense::hover())
-            .on_hover_text(dir.to_string_lossy());
     }
 
     fn appearance(&mut self, ui: &mut Ui, t: &Theme) {
@@ -682,6 +807,37 @@ impl App {
         }
     }
 
+    /// Which way up/down colours go: green up (the default) or red up, as
+    /// in China. Each choice shows a rising and a falling candle in its
+    /// colours. Charts follow, keeping custom colours for each way
+    /// (`ChartStyle::follow_theme`).
+    fn direction_settings(&mut self, ui: &mut Ui, t: &Theme) {
+        let was = self.store.settings().red_up;
+        let mut red_up = was;
+        for (value, label) in [(false, tr("Green up, red down")), (true, tr("Red up, green down"))] {
+            let (up, down) = if value { (t.neg, t.pos) } else { (t.pos, t.neg) };
+            ui.horizontal(|ui| {
+                crate::widgets::radio(ui, &mut red_up, value, label);
+                ui.add_space(4.0);
+                let (r, swatch) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                if swatch.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    red_up = value;
+                }
+                let p = ui.painter();
+                mini_candle(p, pos2(r.left() + 6.0, r.center().y), true, up);
+                mini_candle(p, pos2(r.left() + 17.0, r.center().y), false, down);
+            });
+            ui.add_space(2.0);
+        }
+        if red_up != was {
+            let mut settings = self.store.settings().clone();
+            settings.red_up = red_up;
+            if let Err(e) = self.store.set_settings(settings) {
+                crate::diag::crumb(format!("couldn't save up/down colours: {e}"));
+            }
+        }
+    }
+
     /// The bar cache's size, and Clear (which asks first: `Modal::ClearCache`).
     /// The size is looked up every few seconds while shown.
     fn cache_settings(&mut self, ui: &mut Ui, t: &Theme) {
@@ -841,7 +997,7 @@ impl App {
         });
         ui.add_space(10.0);
         let mut on = self.store.settings().check_updates;
-        if crate::widgets::checkbox(ui, &mut on, tr("Check for updates when Opentern starts")).changed() {
+        if crate::widgets::checkbox(ui, &mut on, tr("Check for updates automatically")).changed() {
             let s = opentern_core::store::Settings {
                 check_updates: on,
                 ..self.store.settings().clone()
@@ -1054,7 +1210,26 @@ impl App {
     fn shortcuts_page(&mut self, ui: &mut Ui, t: &Theme, recording: &mut Option<Action>) {
         use crate::chart::draw::Tool;
         // The next chord goes to the row that's waiting for it.
-        if let Some(a) = *recording {
+        // A hold key is a modifier pressed on its own: Ctrl, Alt or Shift.
+        if let Some(Action::Hold(h)) = *recording {
+            ui.ctx().request_repaint();
+            let (mods, events) = ui.input(|i| (i.modifiers, i.events.clone()));
+            let mut new = crate::keys::Mod::only(mods).map(Some);
+            for e in events {
+                if let egui::Event::Key { key, pressed: true, .. } = e {
+                    match key {
+                        egui::Key::Escape => *recording = None,
+                        egui::Key::Delete | egui::Key::Backspace => new = Some(None),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(m) = new {
+                self.keys.set_hold(h, m);
+                self.keys.save(&mut self.store);
+                *recording = None;
+            }
+        } else if let Some(a) = *recording {
             ui.ctx().request_repaint();
             let events = ui.input(|i| i.events.clone());
             for e in events {
@@ -1136,6 +1311,14 @@ impl App {
         ui.add_space(18.0);
         crate::dialogs::section(ui, t, tr("Drawing tools"));
         shortcut_row(ui, t, Some(Tool::Cross.icon()), tr(Tool::Cross.name()), "Esc");
+        clicked |= self.shortcut_edit_row(ui, t, Some(ph::MAGNET), Action::Magnet, recording);
+        for h in crate::keys::Hold::ALL {
+            let icon = match h {
+                crate::keys::Hold::Magnet => ph::MAGNET,
+                crate::keys::Hold::Straight => Tool::TrendLine.icon(),
+            };
+            clicked |= self.shortcut_edit_row(ui, t, Some(icon), Action::Hold(h), recording);
+        }
         for tool in Tool::ALL.into_iter().filter(|t| *t != Tool::Cross) {
             clicked |= self.shortcut_edit_row(ui, t, Some(tool.icon()), Action::Tool(tool), recording);
         }
@@ -1374,7 +1557,8 @@ fn waiting_slot(ui: &Ui, t: &Theme, right: f32, cy: f32, pulse: f32) -> Rect {
     cap
 }
 
-/// The app icon as a texture, rendered once from the packaged SVG.
+/// The app icon as a texture, rendered once from the packaged SVG (blue in
+/// Opentern Dev, `theme::dev_blue`).
 pub(crate) fn app_logo(ctx: &egui::Context) -> egui::TextureHandle {
     let id = egui::Id::new("opentern-app-logo");
     if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
@@ -1390,6 +1574,7 @@ pub(crate) fn app_logo(ctx: &egui::Context) -> egui::TextureHandle {
     ) {
         let k = SIZE as f32 / tree.size().width().max(tree.size().height());
         resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
+        crate::theme::dev_blue(pm.data_mut());
         img = egui::ColorImage::from_rgba_premultiplied([SIZE as usize; 2], pm.data());
     }
     let tex = ctx.load_texture("opentern-app-logo", img, egui::TextureOptions::LINEAR);
@@ -1438,6 +1623,23 @@ fn elide_middle(ui: &Ui, text: &str, width: f32) -> String {
         .collect()
 }
 
+/// A small candle centred on `c`: its body high for a rising one, low for
+/// a falling one, so the pair reads as up then down.
+fn mini_candle(p: &egui::Painter, c: egui::Pos2, rising: bool, color: egui::Color32) {
+    let x = c.x.round() + 0.5;
+    let (top, bottom) = if rising {
+        (c.y - 5.0, c.y + 2.0)
+    } else {
+        (c.y - 2.0, c.y + 5.0)
+    };
+    p.line_segment([pos2(x, top - 3.0), pos2(x, bottom + 3.0)], Stroke::new(1.0, color));
+    p.rect_filled(
+        Rect::from_min_max(pos2(x - 3.5, top), pos2(x + 3.5, bottom)),
+        1.0,
+        color,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1454,6 +1656,7 @@ mod tests {
             high: 1.0,
             low: 1.0,
             close: 1.0,
+            quote_volume: None,
             volume: 1.0,
         };
         opentern_data::cache::Cache::open(&cache)

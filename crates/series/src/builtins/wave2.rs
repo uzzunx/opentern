@@ -855,6 +855,65 @@ struct Sessions {
     zones: Vec<(jiff::tz::TimeZone, i32, i32, u32)>,
 }
 
+/// A forex trading session: a financial centre's working day, in its own
+/// time (so daylight saving moves it), Monday to Friday.
+pub struct FxSession {
+    /// Saved as this (the Calendar's picker).
+    pub key: &'static str,
+    pub name: &'static str,
+    pub tz: &'static str,
+    /// Opens and closes, local (hour, minute).
+    pub open: (i8, i8),
+    pub close: (i8, i8),
+    /// Its colour (0xRRGGBB): Forex Sessions' shading and the Calendar's
+    /// session clock.
+    pub color: u32,
+    /// Its flag (flag-icons' code).
+    pub flag: &'static str,
+}
+
+/// The four forex sessions, as traders usually count them, in the order
+/// they open: Sydney (07:00–16:00, where the week starts), Tokyo, London
+/// and New York (08:00 or 09:00 to 17:00 or 18:00 where they are).
+pub const FX_SESSIONS: [FxSession; 4] = [
+    FxSession {
+        key: "fx-sydney",
+        name: "Sydney",
+        tz: "Australia/Sydney",
+        open: (7, 0),
+        close: (16, 0),
+        color: 0xAB47BC,
+        flag: "au",
+    },
+    FxSession {
+        key: "fx-tokyo",
+        name: "Tokyo",
+        tz: "Asia/Tokyo",
+        open: (9, 0),
+        close: (18, 0),
+        color: 0xEC407A,
+        flag: "jp",
+    },
+    FxSession {
+        key: "fx-london",
+        name: "London",
+        tz: "Europe/London",
+        open: (8, 0),
+        close: (17, 0),
+        color: 0x42A5F5,
+        flag: "gb",
+    },
+    FxSession {
+        key: "fx-newyork",
+        name: "New York",
+        tz: "America/New_York",
+        open: (8, 0),
+        close: (17, 0),
+        color: 0xFFA726,
+        flag: "us",
+    },
+];
+
 impl Study for Sessions {
     fn step(&mut self, c: &Ctx, o: &mut Out) {
         if !c.tf.is_intraday() {
@@ -1482,6 +1541,29 @@ pub(super) fn metas() -> Vec<Meta> {
                         ),
                     ],
                 })
+            },
+        ),
+        meta(
+            "fx_sessions",
+            "Forex Sessions",
+            "FX Sessions",
+            Trend,
+            Overlay,
+            vec![],
+            vec![],
+            |_| {
+                let zones = FX_SESSIONS
+                    .iter()
+                    .map(|s| {
+                        (
+                            jiff::tz::TimeZone::get(s.tz).unwrap_or(jiff::tz::TimeZone::UTC),
+                            s.open.0 as i32 * 60 + s.open.1 as i32,
+                            s.close.0 as i32 * 60 + s.close.1 as i32,
+                            Rgba::hex(s.color).transp(90).0,
+                        )
+                    })
+                    .collect();
+                Box::new(Sessions { zones })
             },
         ),
         {

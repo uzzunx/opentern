@@ -1,5 +1,6 @@
 //! Watches alerts with no chart: a data session per (symbol, interval) an
-//! alert needs, and each plot or script alert's study run on those bars.
+//! alert needs (each symbol of a watchlist alert's list), and each plot or
+//! script alert's study run on those bars, per symbol.
 //! The app uses it for alerts whose symbol or study isn't on the chart;
 //! the background process (`opentern --daemon`) for every alert. Nothing
 //! here touches the UI.
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 
 /// What an alert sees now.
 pub enum Probe {
-    /// (value, level, bar time) for price, line and plot alerts.
+    /// (value, level, bar time) for price, line, plot and move alerts.
     Values(f64, f64, i64),
     /// Script alerts: every (bar time, message, alertcondition title) the
     /// script raised, and the forming bar's time.
@@ -28,9 +29,17 @@ struct Feed {
     symbol: Symbol,
     tf: Timeframe,
     bars: Vec<Bar>,
+    /// The first bar of each day, kept along with `bars` (it took a pass
+    /// over the whole history on every tick).
+    sessions: Vec<bool>,
+    tz: jiff::tz::TimeZone,
     /// Bumped on every change; `resets` when the whole series is replaced.
     version: u64,
     resets: u64,
+    /// The session's fresh data has come (`Status::Live`). Before it the
+    /// bars are the cache's, whose last close can be hours old; alerts
+    /// wait, or they fired on it.
+    live: bool,
 }
 
 struct Run {
@@ -40,17 +49,30 @@ struct Run {
     version: u64,
     resets: u64,
     error: Option<String>,
+    /// A whole-history run under way off the UI thread (the alert waits
+    /// for it; it's stepped over the ticks since once it's back).
+    job: Option<crate::chart::jobs::Job>,
 }
 
 pub struct Watcher {
     feeds: HashMap<String, Feed>,
-    runs: HashMap<i64, Run>,
+    /// Each alert's study, per symbol it watches.
+    runs: HashMap<(i64, String), Run>,
     scripts: PathBuf,
 }
 
-/// The data an alert needs: its symbol on its interval.
-fn feed_key(a: &Alert) -> String {
-    format!("{}|{}", a.symbol, a.tf)
+/// The data an alert needs for one symbol: that symbol on its interval.
+fn feed_key(symbol: &str, tf: &str) -> String {
+    format!("{symbol}|{tf}")
+}
+
+/// The symbols an alert watches, with their details: its own, or every
+/// one in its watchlist.
+pub fn targets(a: &Alert) -> Vec<Symbol> {
+    match &a.list {
+        Some(l) => l.symbols.clone(),
+        None => vec![a.sym.clone().unwrap_or_else(|| Symbol::bare(&a.symbol))],
+    }
 }
 
 impl Watcher {
@@ -76,8 +98,9 @@ impl Watcher {
         for a in alerts {
             ids.push(a.id);
             let Some(tf) = Timeframe::parse(&a.tf) else { continue };
-            let sym = a.sym.clone().unwrap_or_else(|| Symbol::bare(&a.symbol));
-            wanted.entry(feed_key(a)).or_insert((sym, tf));
+            for sym in targets(a) {
+                wanted.entry(feed_key(&sym.id, &a.tf)).or_insert((sym, tf));
+            }
         }
         self.feeds.retain(|k, f| {
             let keep = wanted.contains_key(k);
@@ -97,6 +120,7 @@ impl Watcher {
                 tf,
                 ext: false,
             });
+            let tz = jiff::tz::TimeZone::get(&symbol.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
             self.feeds.insert(
                 k,
                 Feed {
@@ -104,12 +128,15 @@ impl Watcher {
                     symbol,
                     tf,
                     bars: Vec::new(),
+                    sessions: Vec::new(),
+                    tz,
                     version: 0,
                     resets: 0,
+                    live: false,
                 },
             );
         }
-        self.runs.retain(|id, _| ids.contains(id));
+        self.runs.retain(|(id, _), _| ids.contains(id));
     }
 
     /// Takes the hub events meant for its sessions; hands back the rest.
@@ -124,6 +151,7 @@ impl Watcher {
         };
         match e {
             Event::Bars { bars, .. } => {
+                f.sessions = sessions(&bars, f.tf, &f.tz);
                 f.bars = bars;
                 f.version += 1;
                 f.resets += 1;
@@ -132,11 +160,17 @@ impl Watcher {
                 match f.bars.last_mut() {
                     Some(last) if last.time == bar.time => *last = bar,
                     Some(last) if last.time > bar.time => return None,
-                    _ => f.bars.push(bar),
+                    _ => {
+                        f.bars.push(bar);
+                        let n = f.bars.len();
+                        let tail = sessions(&f.bars[n.saturating_sub(2)..], f.tf, &f.tz);
+                        f.sessions.push(tail.last().copied().unwrap_or(true));
+                    }
                 }
                 f.version += 1;
             }
             Event::Lot { min_qty, .. } => f.symbol.min_qty = min_qty,
+            Event::Status { status, .. } => f.live = status == opentern_data::hub::Status::Live,
             _ => {}
         }
         None
@@ -146,20 +180,30 @@ impl Watcher {
     pub fn price(&self, symbol: &str) -> Option<f64> {
         self.feeds
             .values()
-            .filter(|f| f.symbol.id == symbol)
+            .filter(|f| f.symbol.id == symbol && f.live)
             .filter_map(|f| f.bars.last())
             .max_by_key(|b| b.time)
             .map(|b| b.close)
     }
 
-    /// A study's error, if its alert's study couldn't be built.
+    /// A study's error, if its alert's study couldn't be built (for any
+    /// of its symbols).
     pub fn error(&self, id: i64) -> Option<&str> {
-        self.runs.get(&id).and_then(|r| r.error.as_deref())
+        self.runs
+            .iter()
+            .find(|((a, _), r)| *a == id && r.error.is_some())
+            .and_then(|(_, r)| r.error.as_deref())
     }
 
-    /// What the alert sees now.
+    /// What the alert sees now (on its own symbol).
     pub fn probe(&mut self, a: &Alert, now: i64) -> Probe {
-        let Some(f) = self.feeds.get(&feed_key(a)) else {
+        let symbol = a.symbol.clone();
+        self.probe_on(a, &symbol, now)
+    }
+
+    /// What the alert sees now on `symbol` (one of a watchlist alert's).
+    pub fn probe_on(&mut self, a: &Alert, symbol: &str, now: i64) -> Probe {
+        let Some(f) = self.feeds.get(&feed_key(symbol, &a.tf)).filter(|f| f.live) else {
             return Probe::Nothing;
         };
         let Some(last) = f.bars.last() else {
@@ -172,9 +216,23 @@ impl Watcher {
                 Some(l) => Probe::Values(price, l, bucket),
                 None => Probe::Nothing,
             },
+            Condition::Move { .. } => {
+                let closes: Vec<f64> = f
+                    .bars
+                    .iter()
+                    .rev()
+                    .take(a.condition.move_bars() + 1)
+                    .rev()
+                    .map(|b| b.close)
+                    .collect();
+                match a.condition.move_from(&closes) {
+                    Some((v, l)) => Probe::Values(v, l, bucket),
+                    None => Probe::Nothing,
+                }
+            }
             Condition::Plot { plot, value, .. } => {
                 let (plot, value) = (*plot, *value);
-                let Some(inst) = self.run(a) else {
+                let Some(inst) = self.run(a, symbol) else {
                     return Probe::Nothing;
                 };
                 match inst.out.plots.get(plot).and_then(|p| p.last()) {
@@ -183,7 +241,7 @@ impl Watcher {
                 }
             }
             Condition::Script { .. } => {
-                let Some(inst) = self.run(a) else {
+                let Some(inst) = self.run(a, symbol) else {
                     return Probe::Nothing;
                 };
                 script_alerts(inst).map_or(Probe::Nothing, |list| Probe::Script(list, bucket))
@@ -193,12 +251,13 @@ impl Watcher {
 
     /// The alert's study, built on first use and brought up to date with
     /// its feed.
-    fn run(&mut self, a: &Alert) -> Option<&Instance> {
+    fn run(&mut self, a: &Alert, symbol: &str) -> Option<&Instance> {
         let spec = a.study_spec.as_ref()?;
-        let fk = feed_key(a);
+        let fk = feed_key(symbol, &a.tf);
         let f = self.feeds.get(&fk)?;
         let key = format!("{fk}|{}|{}", spec.id, spec.inputs);
-        let stale = self.runs.get(&a.id).is_none_or(|r| r.key != key);
+        let rk = (a.id, symbol.to_string());
+        let stale = self.runs.get(&rk).is_none_or(|r| r.key != key);
         if stale {
             let built = build(&self.scripts, &spec.id, &spec.inputs, &f.symbol);
             let (inst, error) = match built {
@@ -209,30 +268,72 @@ impl Watcher {
                 }
             };
             self.runs.insert(
-                a.id,
+                rk.clone(),
                 Run {
                     key,
                     inst,
                     version: 0,
                     resets: u64::MAX,
                     error,
+                    job: None,
                 },
             );
         }
-        let r = self.runs.get_mut(&a.id)?;
+        let r = self.runs.get_mut(&rk)?;
         let inst = r.inst.as_mut()?;
         let last_forming = !crate::strategy::is_pine_strategy(inst)
             || crate::strategy::last_bar_forming(&f.symbol, f.tf, &f.bars, false);
+        // A whole-history run that's back: kept if the bars it ran on are
+        // still there (then stepped over the ticks since, below).
+        if let Some(job) = &r.job {
+            match job.poll() {
+                None => return None,
+                Some(Ok(done)) if crate::chart::jobs::fits(&job.bars, &f.bars) => {
+                    // Its forming bar mustn't run twice (`varip` counts runs).
+                    let same = *job.bars == f.bars;
+                    *inst = done;
+                    r.job = None;
+                    r.version = if same { f.version } else { 0 };
+                }
+                Some(Ok(_)) => {
+                    r.job = None;
+                    r.resets = u64::MAX;
+                }
+                Some(Err(why)) => {
+                    r.job = None;
+                    r.error = Some(why);
+                    r.inst = None;
+                    return None;
+                }
+            }
+        }
         if r.version != f.version || inst.last_is_closed() == last_forming {
-            let tz = jiff::tz::TimeZone::get(&f.symbol.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
-            let s = sessions(&f.bars, f.tf, &tz);
             if r.resets != f.resets {
-                inst.recompute_with_last(&f.bars, &s, f.tf, last_forming);
+                r.resets = f.resets;
+                // The whole history, off the UI thread when it can.
+                if crate::chart::jobs::by_default() && crate::chart::jobs::available() {
+                    let work = crate::chart::jobs::Work {
+                        meta: inst.meta,
+                        inputs: inst.inputs.clone(),
+                        factory: inst.factory(),
+                        links: Default::default(),
+                        // The watcher runs on the bars as they traded.
+                        real: None,
+                        bars: std::sync::Arc::new(f.bars.clone()),
+                        sessions: std::sync::Arc::new(f.sessions.clone()),
+                        tf: f.tf,
+                        last_forming,
+                    };
+                    if let Some(job) = crate::chart::jobs::Job::start(a.id as u64, work) {
+                        r.job = Some(job);
+                        return None;
+                    }
+                }
+                inst.recompute_with_last(&f.bars, &f.sessions, f.tf, last_forming);
             } else {
-                inst.update_with_last(&f.bars, &s, f.tf, last_forming);
+                inst.update_with_last(&f.bars, &f.sessions, f.tf, last_forming);
             }
             r.version = f.version;
-            r.resets = f.resets;
         }
         r.inst.as_ref()
     }
@@ -284,6 +385,7 @@ mod tests {
             high: c,
             low: c,
             close: c,
+            quote_volume: None,
             volume: 1.0,
         }
     }
@@ -325,6 +427,9 @@ mod tests {
             })
             .is_none()
         );
+        // The cache's bars come first: the alert waits for the fresh ones.
+        assert!(matches!(w.probe(&a, 0), Probe::Nothing));
+        live(&mut w, session);
         let Probe::Values(v, _, t) = w.probe(&a, 0) else {
             panic!("no value")
         };
@@ -343,5 +448,105 @@ mod tests {
         // Dropping the alert closes the session.
         w.sync(std::iter::empty(), &|r| sent.borrow_mut().push(r));
         assert!(matches!(sent.borrow().last(), Some(Request::Close { .. })));
+    }
+
+    fn sma_alert() -> Alert {
+        Alert {
+            id: 8,
+            symbol: "BINANCE:BTCUSDT".into(),
+            tf: "1h".into(),
+            condition: Condition::Plot {
+                uid: 1,
+                study: "SMA".into(),
+                plot: 0,
+                title: "SMA".into(),
+                op: Op::Crossing,
+                value: Some(0.0),
+            },
+            study_spec: Some(StudySpec {
+                id: "sma".into(),
+                inputs: serde_json::Value::Null,
+            }),
+            ..Alert::default()
+        }
+    }
+
+    fn live(w: &mut Watcher, session: u64) {
+        w.apply(Event::Status {
+            chart: session,
+            status: opentern_data::hub::Status::Live,
+        });
+    }
+
+    fn opened(w: &mut Watcher, a: &Alert) -> u64 {
+        let sent = std::cell::RefCell::new(Vec::new());
+        w.sync(std::iter::once(a), &|r| sent.borrow_mut().push(r));
+        match sent.borrow().first() {
+            Some(Request::Open { chart, .. }) => *chart,
+            _ => panic!("no session opened"),
+        }
+    }
+
+    /// The day marks kept along with the ticks are the ones a pass over
+    /// the whole history gives (they used to be found again every tick).
+    #[test]
+    fn sessions_follow_the_ticks() {
+        let mut w = Watcher::new(std::env::temp_dir());
+        let a = sma_alert();
+        let session = opened(&mut w, &a);
+        let bars: Vec<Bar> = (0..30).map(|i| bar(i * 3_600_000, 100.0)).collect();
+        w.apply(Event::Bars {
+            chart: session,
+            bars,
+            complete: true,
+        });
+        for i in 29..100 {
+            w.apply(Event::Tick {
+                chart: session,
+                bar: bar(i * 3_600_000, 101.0),
+            });
+        }
+        let f = w.feeds.values().next().unwrap();
+        assert_eq!(f.bars.len(), 100);
+        assert_eq!(f.sessions, sessions(&f.bars, f.tf, &f.tz));
+        assert!(f.sessions.iter().filter(|s| **s).count() >= 4, "crossed days");
+    }
+
+    /// The study's whole-history run goes off the UI thread: the alert
+    /// waits for it, then sees what it would have in place.
+    #[test]
+    fn a_plot_alert_waits_for_its_run_off_the_ui_thread() {
+        crate::chart::jobs::IN_TESTS.with(|b| b.set(true));
+        let mut w = Watcher::new(std::env::temp_dir());
+        let a = sma_alert();
+        let session = opened(&mut w, &a);
+        let bars: Vec<Bar> = (0..40).map(|i| bar(i * 3_600_000, 100.0 + i as f64)).collect();
+        w.apply(Event::Bars {
+            chart: session,
+            bars,
+            complete: true,
+        });
+        live(&mut w, session);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let v = loop {
+            match w.probe(&a, 0) {
+                Probe::Values(v, _, _) => break v,
+                _ => {
+                    assert!(std::time::Instant::now() < deadline, "the run never came back");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        };
+        crate::chart::jobs::IN_TESTS.with(|b| b.set(false));
+        assert!((v - 135.0).abs() < 1e-9, "{v}");
+        // A tick then steps it in place.
+        w.apply(Event::Tick {
+            chart: session,
+            bar: bar(39 * 3_600_000, 148.0),
+        });
+        let Probe::Values(v, _, _) = w.probe(&a, 0) else {
+            panic!("no value")
+        };
+        assert!((v - 136.0).abs() < 1e-9, "{v}");
     }
 }

@@ -3,7 +3,7 @@
 //! then the live stream, reconnecting as needed), one thread for watchlist
 //! quotes, one for symbol search. Nothing here blocks the UI.
 
-use crate::binance::{self, Binance};
+use crate::binance::Binance;
 use crate::cache::Cache;
 pub use crate::creds::Credentials;
 use crate::demo::{self, Demo};
@@ -12,17 +12,22 @@ use crate::resample;
 use crate::yahoo::Yahoo;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::tz::TimeZone;
-use opentern_core::{Bar, Symbol, Timeframe};
+use opentern_core::{Bar, SearchFilter, Symbol, Timeframe};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 /// Bars shown when a chart opens; more load as you scroll back.
 const INITIAL: usize = 5000;
 /// Base bars fetched at most for a resampled interval.
 const MAX_BASE: usize = 40_000;
+/// The same for a one-off fetch (`Request::Fetch`: scripts' feeds, the
+/// bar magnifier's lower timeframe, which TradingView lets reach 200,000
+/// bars). Refreshes take only the newest from the provider; the rest is
+/// the cache's.
+const FETCH_MAX_BASE: usize = 200_000;
 /// Bars per "load more" step.
 const MORE: usize = 5000;
 
@@ -47,9 +52,12 @@ pub enum Request {
     Quotes {
         symbols: Vec<Symbol>,
     },
+    /// `filter` narrows it: the matches it lets through come back, up to
+    /// the usual number.
     Search {
         seq: u64,
         query: String,
+        filter: SearchFilter,
     },
     /// Keys for the providers that need an account (from the keychain).
     Credentials(Credentials),
@@ -263,24 +271,43 @@ enum Cmd {
     Stop,
 }
 
+/// A chart's session, as the manager holds it.
+struct SessionHandle {
+    cmds: Sender<Cmd>,
+    /// Set when the chart closes (another symbol picked): its downloads
+    /// stop at their next request (`limits::set_cancel`) instead of
+    /// fetching history nobody will see.
+    cancel: Arc<AtomicBool>,
+}
+
+impl SessionHandle {
+    fn stop(self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        let _ = self.cmds.send(Cmd::Stop);
+    }
+}
+
 fn manager(dir: PathBuf, demo: bool, rx: Receiver<Request>, out: Out) {
-    let mut sessions: HashMap<u64, Sender<Cmd>> = HashMap::new();
+    let mut sessions: HashMap<u64, SessionHandle> = HashMap::new();
     // What each chart shows, to restart it when keys change.
     let mut opened: HashMap<u64, (Symbol, Timeframe, bool)> = HashMap::new();
-    let spawn = |chart: u64, symbol: Symbol, tf: Timeframe, ext: bool| -> Option<Sender<Cmd>> {
+    let spawn = |chart: u64, symbol: Symbol, tf: Timeframe, ext: bool| -> Option<SessionHandle> {
         let (tx, cmd_rx) = unbounded();
         let (dir, out) = (dir.clone(), out.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
         std::thread::Builder::new()
             .name(format!("data-{}", symbol.ticker()))
             .spawn(move || {
+                crate::limits::set_cancel(flag);
                 let symbol = carry_on(&dir, demo, vec![symbol], &out).remove(0);
                 Session::run(chart, symbol, tf, ext, dir, demo, cmd_rx, out)
             })
             .ok()
-            .map(|_| tx)
+            .map(|_| SessionHandle { cmds: tx, cancel })
     };
-    let mut quotes: Option<Sender<Cmd>> = None;
-    let (search_tx, search_rx) = unbounded::<(u64, String)>();
+    let mut quotes: Option<Sender<QuoteCmd>> = None;
+    let (search_tx, search_rx) = unbounded::<(u64, String, SearchFilter)>();
     {
         let (dir, out) = (dir.clone(), out.clone());
         std::thread::Builder::new()
@@ -379,12 +406,13 @@ fn manager(dir: PathBuf, demo: bool, rx: Receiver<Request>, out: Out) {
             }
             Request::Open { chart, symbol, tf, ext } => {
                 if let Some(old) = sessions.remove(&chart) {
-                    let _ = old.send(Cmd::Stop);
+                    old.stop();
                 }
                 opened.insert(chart, (symbol.clone(), tf, ext));
                 if symbol.min_qty == 0.0
                     && !demo
                     && !crate::binance::is_perp(&symbol)
+                    && opentern_core::oi_perp(&symbol.id).is_none()
                     && let Some(ticker) = symbol.id.strip_prefix("BINANCE:").map(str::to_string)
                 {
                     let out = out.clone();
@@ -400,44 +428,47 @@ fn manager(dir: PathBuf, demo: bool, rx: Receiver<Request>, out: Out) {
             }
             Request::More { chart } => {
                 if let Some(s) = sessions.get(&chart) {
-                    let _ = s.send(Cmd::More);
+                    let _ = s.cmds.send(Cmd::More);
                 }
             }
             Request::Close { chart } => {
                 if let Some(s) = sessions.remove(&chart) {
-                    let _ = s.send(Cmd::Stop);
+                    s.stop();
                 }
                 opened.remove(&chart);
             }
             Request::Quotes { symbols } => {
-                if let Some(q) = quotes.take() {
-                    let _ = q.send(Cmd::Stop);
+                // One worker for good: a new list changes what it follows
+                // (issue #76), it doesn't start over.
+                if quotes.is_none() {
+                    let (tx, cmd_rx) = unbounded();
+                    let (out, dir) = (out.clone(), dir.clone());
+                    if std::thread::Builder::new()
+                        .name("data-quotes".into())
+                        .spawn(move || quote_worker(demo, dir, cmd_rx, out))
+                        .is_ok()
+                    {
+                        quotes = Some(tx);
+                    }
                 }
-                let (tx, cmd_rx) = unbounded();
-                let out = out.clone();
-                let dir = dir.clone();
-                if std::thread::Builder::new()
-                    .name("data-quotes".into())
-                    .spawn(move || {
-                        let symbols = carry_on(&dir, demo, symbols, &out);
-                        quote_worker(symbols, demo, cmd_rx, out)
-                    })
-                    .is_ok()
-                {
-                    quotes = Some(tx);
+                if let Some(q) = &quotes {
+                    let _ = q.send(QuoteCmd::Set(symbols));
                 }
             }
-            Request::Search { seq, query } => {
-                let _ = search_tx.send((seq, query));
+            Request::Search { seq, query, filter } => {
+                let _ = search_tx.send((seq, query, filter));
             }
             Request::Credentials(c) => {
                 let changed = *creds().read().unwrap_or_else(|e| e.into_inner()) != c;
                 *creds().write().unwrap_or_else(|e| e.into_inner()) = c;
                 // Charts may now come from another source: restart them.
                 if changed {
+                    // Fetch the new key's symbol list now, so it's in by
+                    // the time search opens.
+                    let _ = search_tx.send((KEYS_CHANGED, String::new(), SearchFilter::default()));
                     for (chart, (symbol, tf, ext)) in &opened {
                         if let Some(old) = sessions.remove(chart) {
-                            let _ = old.send(Cmd::Stop);
+                            old.stop();
                         }
                         if let Some(tx) = spawn(*chart, symbol.clone(), *tf, *ext) {
                             sessions.insert(*chart, tx);
@@ -534,7 +565,7 @@ fn fetch_bars(
         (Some(t), Some(b)) if b > 0 => (t / b).max(1) as usize,
         _ => 22,
     };
-    let wanted = (count.max(1) * ratio + ratio).min(MAX_BASE);
+    let wanted = (count.max(1) * ratio + ratio).min(FETCH_MAX_BASE);
     let cache = if demo || crate::expr::is_custom(&symbol.id) {
         None
     } else {
@@ -544,10 +575,15 @@ fn fetch_bars(
         .as_ref()
         .and_then(|c| c.last(&symbol.id, base, wanted).ok())
         .unwrap_or_default();
+    let recorded = provider.recorded();
     let fresh = match bars.last() {
+        // History the source can't give again is kept, whatever the gap.
+        Some(_) if recorded => provider
+            .since(symbol, base, overlap_start(&bars))
+            .map(|f| crate::oi::observe_all(&bars, f)),
         Some(last) if bars.len() >= wanted / 2 => {
-            let behind = (crate::provider::now_ms() - last.time) / base.millis().unwrap_or(86_400_000);
-            if behind as usize > wanted {
+            let behind = bars_behind(last.time, base);
+            if behind > wanted {
                 bars.clear();
                 provider.latest(symbol, base, wanted)
             } else {
@@ -588,11 +624,10 @@ fn fetch_bars(
     for b in fresh {
         match bars.last() {
             Some(l) if l.time == b.time => *bars.last_mut().expect("non-empty") = b,
-            Some(l) if l.time > b.time => {
-                if let Ok(i) = bars.binary_search_by_key(&b.time, |x| x.time) {
-                    bars[i] = b;
-                }
-            }
+            Some(l) if l.time > b.time => match bars.binary_search_by_key(&b.time, |x| x.time) {
+                Ok(i) => bars[i] = b,
+                Err(i) => bars.insert(i, b),
+            },
             _ => bars.push(b),
         }
     }
@@ -600,7 +635,7 @@ fn fetch_bars(
     let mut series = if base == tf {
         bars
     } else {
-        resample::resample_at(&bars, tf, &tz, round_the_clock(symbol))
+        resample::resample_on(&bars, tf, &tz, day_starts(symbol))
     };
     let skip = series.len().saturating_sub(count);
     series.drain(..skip);
@@ -671,6 +706,9 @@ pub(crate) fn provider_for(sym: &Symbol, demo: bool) -> Arc<dyn Provider> {
     if demo {
         return Arc::new(Demo);
     }
+    if let Some(p) = crate::oi::OpenInterest::for_symbol(sym) {
+        return Arc::new(p);
+    }
     let c = creds().read().unwrap_or_else(|e| e.into_inner()).clone();
     match sym.exchange() {
         "BINANCE" if crate::binance::is_perp(sym) => Arc::new(Binance::perp()),
@@ -680,6 +718,8 @@ pub(crate) fn provider_for(sym: &Symbol, demo: bool) -> Arc<dyn Provider> {
         "OKX" => Arc::new(crate::okx::Okx::default()),
         "COINBASE" => Arc::new(crate::coinbase::Coinbase::default()),
         "KRAKEN" => Arc::new(crate::kraken::Kraken::default()),
+        "BITFINEX" => Arc::new(crate::bitfinex::Bitfinex::default()),
+        "GEMINI" => Arc::new(crate::gemini::Gemini::default()),
         "HYPERLIQUID" => Arc::new(crate::hyperliquid::Hyperliquid::default()),
         "OANDA" => match &c.oanda {
             Some((token, account, live)) => Arc::new(crate::oanda::Oanda::new(token, account, *live)),
@@ -710,17 +750,22 @@ fn listed_source(exchange: &str) -> Option<&'static str> {
         "OKX" => "okx",
         "COINBASE" => "coinbase",
         "KRAKEN" => "kraken",
+        "BITFINEX" => "bitfinex",
+        "GEMINI" => "gemini",
         _ => return None,
     })
 }
 
 /// Where a crypto pair carries on when its exchange stopped trading it:
 /// the same coin on the best other exchange (USDT/USD first; Binance,
-/// Coinbase, Bybit, OKX, Kraken). None while it still trades, when the
+/// Coinbase, Bybit, OKX, Kraken, Bitfinex, Gemini). None while it still trades, when the
 /// exchange's list isn't in yet, or when no exchange has the coin.
 pub fn successor(known: &[Symbol], sym: &Symbol) -> Option<Symbol> {
     // Perpetuals carry on as perpetuals or not at all (no spot stand-in).
-    if sym.kind != opentern_core::AssetKind::Crypto || crate::binance::is_perp(sym) {
+    if sym.kind != opentern_core::AssetKind::Crypto
+        || crate::binance::is_perp(sym)
+        || opentern_core::oi_perp(&sym.id).is_some()
+    {
         return None;
     }
     listed_source(sym.exchange())?;
@@ -756,11 +801,6 @@ fn funding(sym: &Symbol, demo: bool) -> crate::provider::Result<(f64, i64)> {
         _ => Err(crate::provider::Error::Bad("No funding rate for this symbol.".into())),
     }
 }
-
-/// When the exchanges' symbol lists were last fetched. Renamed when the
-/// lists gain a source (v2: perpetuals; v3: Hyperliquid; v4: its USDC names; v5: its builder dexes;
-/// v6: their names), so they're fetched again at once.
-const LISTS_AT: &str = "symbol_lists_at_v6";
 
 /// Swaps delisted pairs for their successors, saying so once each.
 fn carry_on(dir: &std::path::Path, demo: bool, symbols: Vec<Symbol>, out: &Out) -> Vec<Symbol> {
@@ -820,109 +860,47 @@ fn extended_provider(sym: &Symbol) -> Option<Arc<dyn Provider>> {
     }
 }
 
-/// Markets whose intraday bars start at midnight, not at the first bar of
-/// the day (`resample::resample_at`): crypto trades round the clock.
-fn round_the_clock(sym: &Symbol) -> bool {
-    opentern_core::calendar::Market::of(sym) == opentern_core::calendar::Market::Crypto
+/// Where a symbol's intraday days begin (`resample::resample_on`): crypto
+/// trades round the clock, so at midnight; forex (and the futures and CFDs
+/// filed with it) at 17:00 New York; everything else at its session open.
+fn day_starts(sym: &Symbol) -> resample::Day {
+    use opentern_core::calendar::Market;
+    match Market::of(sym) {
+        Market::Crypto => resample::Day::Midnight,
+        Market::Forex => resample::Day::Forex,
+        _ => resample::Day::FirstBar,
+    }
 }
 
 fn yahoo_routed(sym: &Symbol) -> bool {
     let c = creds().read().unwrap_or_else(|e| e.into_inner());
     match sym.exchange() {
-        "BINANCE" | "BYBIT" | "OKX" | "COINBASE" | "KRAKEN" | "HYPERLIQUID" | "OANDA" | "IBKR" | "NYFED" => false,
+        "BINANCE" | "BYBIT" | "OKX" | "COINBASE" | "KRAKEN" | "BITFINEX" | "GEMINI" | "HYPERLIQUID" | "OANDA"
+        | "IBKR" | "NYFED" => false,
         "NASDAQ" | "NYSE" | "AMEX" => c.alpaca.is_none(),
         "NSE" | "BSE" => c.upstox.is_none(),
         _ => true,
     }
 }
 
-/// Crypto exchanges other than Binance: their public streams are free and
-/// take many connections, so each watched pair gets its own (Binance's
-/// pairs share one combined stream instead).
-fn streams_quotes(sym: &Symbol) -> bool {
-    matches!(sym.exchange(), "BYBIT" | "OKX" | "COINBASE" | "KRAKEN" | "HYPERLIQUID")
-        || (sym.exchange() == "BINANCE" && crate::binance::is_perp(sym))
-}
-
-/// A pair's live price and previous daily close, from the exchange's own
-/// stream of daily bars (as its chart gets them), until `stop` is set.
-/// Reconnects with backoff.
-fn stream_quote(sym: Symbol, tx: Sender<(String, f64, f64)>, stop: Arc<AtomicBool>) {
-    let Some(day) = Timeframe::parse("1D") else { return };
-    let stopped = || stop.load(Ordering::Relaxed);
-    let mut backoff = Duration::from_secs(1);
-    while !stopped() {
-        let started = Instant::now();
-        let p = provider_for(&sym, false);
-        if let Ok(bars) = p.latest(&sym, day, 2)
-            && let Some(&last) = bars.last()
-        {
-            let mut prev = if bars.len() >= 2 {
-                bars[bars.len() - 2].close
-            } else {
-                last.open
-            };
-            let (mut today, mut close) = (last.time, last.close);
-            let _ = tx.send((sym.id.clone(), close, prev));
-            // At most one update a second (Coinbase sends every trade).
-            let (mut sent, mut pending) = (Instant::now(), false);
-            let _ = p.stream(&sym, day, &mut |item| {
-                if let Live::Bar(b) = item {
-                    // A new day: yesterday's last price is the new base.
-                    if b.time > today {
-                        (prev, today) = (close, b.time);
-                    }
-                    if b.time == today && b.close != close {
-                        close = b.close;
-                        pending = true;
-                    }
-                }
-                if pending && sent.elapsed() >= Duration::from_secs(1) {
-                    let _ = tx.send((sym.id.clone(), close, prev));
-                    (sent, pending) = (Instant::now(), false);
-                }
-                !stopped()
-            });
-        }
-        if started.elapsed() > Duration::from_secs(60) {
-            backoff = Duration::from_secs(1);
-        }
-        let until = Instant::now() + backoff;
-        while Instant::now() < until && !stopped() {
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        backoff = (backoff * 2).min(Duration::from_secs(30));
-    }
-}
-
-/// The quote worker's per-pair streams (`stream_quote`), stopped when
-/// dropped (the worker restarts with every new set of symbols).
-#[derive(Default)]
-struct PairStreams {
-    running: HashMap<String, Arc<AtomicBool>>,
-}
-
-impl PairStreams {
-    fn start(&mut self, sym: &Symbol, tx: &Sender<(String, f64, f64)>) {
-        if self.running.contains_key(&sym.id) {
-            return;
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        self.running.insert(sym.id.clone(), stop.clone());
-        let (sym, tx) = (sym.clone(), tx.clone());
-        std::thread::Builder::new()
-            .name("quote-stream".into())
-            .spawn(move || stream_quote(sym, tx, stop))
-            .ok();
-    }
-}
-
-impl Drop for PairStreams {
-    fn drop(&mut self) {
-        for stop in self.running.values() {
-            stop.store(true, Ordering::Relaxed);
-        }
-    }
+/// A pair's two latest daily bars, for its quote stream
+/// (`pricefeed`): today's start, open and close, and the day before's
+/// close.
+fn daily_snapshot(sym: &Symbol) -> Option<crate::pricefeed::Snapshot> {
+    let p = provider_for(sym, false);
+    let bars = p.latest(sym, Timeframe::parse("1D")?, 2).ok()?;
+    let last = bars.last()?;
+    let prev = if bars.len() >= 2 {
+        bars[bars.len() - 2].close
+    } else {
+        last.open
+    };
+    Some(crate::pricefeed::Snapshot {
+        day: last.time,
+        open: last.open,
+        close: last.close,
+        prev,
+    })
 }
 
 /// Last price and previous close from the source's daily bars (for
@@ -963,7 +941,7 @@ fn peek(seq: u64, symbols: Vec<Symbol>, demo: bool, out: &Out) {
         if crate::expr::is_expr(&s.id) {
             continue;
         }
-        if s.exchange() == "BINANCE" && !s.ticker().ends_with(".P") {
+        if s.exchange() == "BINANCE" && !s.ticker().ends_with(".P") && opentern_core::oi_perp(&s.id).is_none() {
             pairs.push(s);
         } else if yahoo_routed(&s) && !crate::yahoo::ticker(&s.id).ends_with("=X") {
             yahoo.push(s);
@@ -1023,7 +1001,9 @@ fn exchange_rank(ex: &str) -> u32 {
         "BYBIT" => 3,
         "OKX" => 4,
         "KRAKEN" => 5,
-        "HYPERLIQUID" => 6,
+        "BITFINEX" => 6,
+        "GEMINI" => 7,
+        "HYPERLIQUID" => 8,
         _ => 9,
     }
 }
@@ -1110,6 +1090,11 @@ impl Session {
     }
 
     fn status(&self, status: Status) {
+        // A closed chart's last words would land on the same chart's new
+        // session when keys changed (it keeps its number).
+        if crate::limits::cancelled() {
+            return;
+        }
         self.out.send(Event::Status {
             chart: self.chart,
             status,
@@ -1134,7 +1119,7 @@ impl Session {
         if self.base == self.tf {
             bars.to_vec()
         } else {
-            resample::resample_at(bars, self.tf, &self.tz, round_the_clock(&self.symbol))
+            resample::resample_on(bars, self.tf, &self.tz, day_starts(&self.symbol))
         }
     }
 
@@ -1164,10 +1149,19 @@ impl Session {
                 self.publish();
             }
         }
+        let recorded = self.provider.recorded();
         let fresh = match self.bars.last() {
+            // History the source can't give again is kept, whatever the
+            // gap (the source tops up only so far back).
+            Some(_) if recorded => {
+                let fresh = self
+                    .provider
+                    .since(&self.symbol, self.base, overlap_start(&self.bars))?;
+                crate::oi::observe_all(&self.bars, fresh)
+            }
             Some(last) => {
-                let behind = (crate::provider::now_ms() - last.time) / self.base.millis().unwrap_or(86_400_000);
-                if behind as usize > wanted {
+                let behind = bars_behind(last.time, self.base);
+                if behind > wanted {
                     // Too far behind to patch: start over.
                     if let Some(c) = &self.cache {
                         let _ = c.clear(&self.cache_id, self.base);
@@ -1239,6 +1233,7 @@ impl Session {
             .as_ref()
             .and_then(|c| c.before(&self.cache_id, self.base, first, n).ok())
             .unwrap_or_default();
+        let mut offline = None;
         if older.len() < n {
             let end = older.first().map(|b| b.time).unwrap_or(first);
             match self.provider.before(&self.symbol, self.base, end, n - older.len()) {
@@ -1249,6 +1244,9 @@ impl Session {
                     self.save(&net);
                     older.splice(0..0, net);
                 }
+                // The cache's bars still show (issue #70); the chart asks
+                // again once they're in, and stops when there are none.
+                Err(e) if !older.is_empty() => offline = Some(e),
                 Err(e) => {
                     self.status(Status::Offline(e.to_string()));
                     return;
@@ -1259,6 +1257,9 @@ impl Session {
             self.bars.splice(0..0, older);
         }
         self.publish();
+        if let Some(e) = offline {
+            self.status(Status::Offline(e.to_string()));
+        }
     }
 
     /// Drains pending commands. Returns false when the chart closed.
@@ -1330,6 +1331,9 @@ impl Session {
                         self.corporate(self.cache.is_none());
                     }
                 }
+                // Closed mid-download: nothing more to say (the same
+                // chart may already be showing its new session).
+                Err(_) if crate::limits::cancelled() => return,
                 Err(e) if self.bars.is_empty() => self.status(Status::Error(e.to_string())),
                 Err(e) => self.status(Status::Offline(e.to_string())),
             }
@@ -1385,6 +1389,10 @@ impl Session {
 
     fn tick(&mut self, b: Bar) {
         let prev = self.bars.last().copied();
+        let b = match prev {
+            Some(p) if self.provider.recorded() => crate::oi::observe(&p, &b),
+            _ => b,
+        };
         if self.upsert(b) {
             // A new bar started, so the previous one is final: keep it.
             if let Some(p) = prev {
@@ -1394,7 +1402,7 @@ impl Session {
         let bar = if self.base == self.tf {
             Some(b)
         } else {
-            resample::resample_last_at(&self.bars, self.tf, &self.tz, round_the_clock(&self.symbol))
+            resample::resample_last_on(&self.bars, self.tf, &self.tz, day_starts(&self.symbol))
         };
         if let Some(bar) = bar {
             self.out.send(Event::Tick { chart: self.chart, bar });
@@ -1408,9 +1416,20 @@ struct Quoter {
     out: Out,
     exprs: Vec<(String, crate::expr::Expr, Vec<String>)>,
     last: HashMap<String, (f64, f64)>,
+    /// The symbols followed now (None: any): a late answer for one taken
+    /// off the list isn't sent.
+    wanted: Option<std::collections::HashSet<String>>,
+    /// Set once its worker stops: nothing more is sent.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Quoter {
+    fn emit(&self, e: Event) {
+        if !self.stopped.load(Ordering::Relaxed) {
+            self.out.send(e);
+        }
+    }
+
     fn send(&mut self, id: String, last: f64, prev: f64) {
         self.set(id.clone(), last, prev);
         self.formulas(&[id]);
@@ -1419,8 +1438,11 @@ impl Quoter {
     /// A symbol's quote, without working out the formulas that use it (a
     /// batch does that once, at the end).
     fn set(&mut self, id: String, last: f64, prev: f64) {
+        if self.wanted.as_ref().is_some_and(|w| !w.contains(&id)) {
+            return;
+        }
         self.last.insert(id.clone(), (last, prev));
-        self.out.send(Event::Quote { id, last, prev });
+        self.emit(Event::Quote { id, last, prev });
     }
 
     /// Quotes for the formulas (custom indices) using any of `changed`.
@@ -1433,7 +1455,7 @@ impl Quoter {
             if let Some(qs) = qs {
                 let l: Vec<f64> = qs.iter().map(|q| q.0).collect();
                 let p: Vec<f64> = qs.iter().map(|q| q.1).collect();
-                self.out.send(Event::Quote {
+                self.emit(Event::Quote {
                     id: eid.clone(),
                     last: e.eval(&l),
                     prev: e.eval(&p),
@@ -1441,6 +1463,15 @@ impl Quoter {
             }
         }
     }
+}
+
+/// How many `base` bars the cache's last bar (opened at `last`) is behind
+/// now. A bar from the future (this computer's clock running behind the
+/// exchange's) counts as none behind: it used to wrap round to a huge
+/// number and throw the whole cache away on every load.
+fn bars_behind(last: i64, base: Timeframe) -> usize {
+    let gap = (crate::provider::now_ms() - last).max(0);
+    usize::try_from(gap / base.millis().unwrap_or(86_400_000).max(1)).unwrap_or(usize::MAX)
 }
 
 /// A Yahoo quote is asked for this often while its market trades (US
@@ -1480,7 +1511,7 @@ fn keyed_due(sym: &Symbol, at: Option<i64>, now: i64) -> bool {
 /// twenty a request and shares its replies with the market overview
 /// (`overview::sparks`); a ticker spark leaves out is asked on its own.
 struct YahooQuotes {
-    syms: Vec<Symbol>,
+    syms: Arc<Vec<Symbol>>,
     /// When each symbol was last asked for (ms).
     tried: HashMap<String, i64>,
     /// The newest spark used per ticker (fetched here or by the overview).
@@ -1501,7 +1532,7 @@ impl YahooQuotes {
                     || opentern_core::calendar::closed_between(m, at, now)))
     }
 
-    fn poll(&mut self, yahoo: &Yahoo, q: &std::cell::RefCell<Quoter>) {
+    fn poll(&mut self, yahoo: &Yahoo, q: &Mutex<Quoter>) {
         if self.round.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             return;
         }
@@ -1528,12 +1559,12 @@ impl YahooQuotes {
             self.seen.insert(t.clone(), *at);
             self.tried.insert(s.id.clone(), now - at.elapsed().as_millis() as i64);
             if let Some((last, prev)) = sp.quote(matches!(s.exchange(), "NSE" | "BSE")) {
-                q.borrow_mut().set(s.id.clone(), last, prev);
+                lock(q).set(s.id.clone(), last, prev);
                 sent.push(s.id.clone());
             }
             if opentern_core::calendar::has_extended_hours(s) {
                 let ext = crate::yahoo::Ext::at(now, sp.price, sp.regular);
-                q.borrow().out.send(Event::Extended { id: s.id.clone(), ext });
+                lock(q).emit(Event::Extended { id: s.id.clone(), ext });
             }
         }
         // Symbols a keyed provider serves (keys can change while running)
@@ -1545,7 +1576,7 @@ impl YahooQuotes {
             .cloned()
             .collect();
         if due.is_empty() {
-            q.borrow().formulas(&sent);
+            lock(q).formulas(&sent);
             return;
         }
         let tickers: Vec<String> = due.iter().map(|s| crate::yahoo::ticker(&s.id)).collect();
@@ -1567,23 +1598,140 @@ impl YahooQuotes {
                 None => yahoo.quote(s).ok(),
             };
             if let Some((last, prev)) = quote {
-                q.borrow_mut().set(s.id.clone(), last, prev);
+                lock(q).set(s.id.clone(), last, prev);
                 sent.push(s.id.clone());
             }
             if opentern_core::calendar::has_extended_hours(s)
                 && (spark.is_some() || opentern_core::calendar::us_extended(now).is_none())
             {
                 let ext = spark.and_then(|sp| crate::yahoo::Ext::at(now, sp.price, sp.regular));
-                q.borrow().out.send(Event::Extended { id: s.id.clone(), ext });
+                lock(q).emit(Event::Extended { id: s.id.clone(), ext });
             }
         }
-        q.borrow().formulas(&sent);
+        lock(q).formulas(&sent);
     }
 }
 
-fn quote_worker(symbols: Vec<Symbol>, demo: bool, cmds: Receiver<Cmd>, out: Out) {
-    let stop = |cmds: &Receiver<Cmd>| cmds.try_iter().any(|c| matches!(c, Cmd::Stop));
-    // Formulas quote through their legs.
+/// What the quote worker is told.
+enum QuoteCmd {
+    /// Follow these symbols (and only these) from now on.
+    Set(Vec<Symbol>),
+}
+
+/// A list of symbols a polling thread reads each round.
+type List = Arc<RwLock<Arc<Vec<Symbol>>>>;
+
+/// Follows the prices of the list `Request::Quotes` last gave, for as long
+/// as the app runs. A new list (a coin switched on the chart counts)
+/// starts only what's new and stops only what's gone (issue #76): the
+/// exchanges' streams take or drop single pairs on their connections
+/// (`pricefeed`), and Yahoo and the keyed providers keep each symbol's
+/// last ask, so a symbol back on the list is asked for when it's due, not
+/// at once. Before, every list started everything over: each pair
+/// reconnected, every Yahoo symbol and keyed symbol was asked for again,
+/// and a user switching coins got blocked by Bybit.
+fn quote_worker(demo: bool, dir: PathBuf, cmds: Receiver<QuoteCmd>, out: Out) {
+    let stopped = Arc::new(AtomicBool::new(false));
+    // However this worker ends, its threads and streams stop with it.
+    let _stop = StopOnDrop(stopped.clone());
+    let q = Arc::new(Mutex::new(Quoter {
+        out: out.clone(),
+        exprs: Vec::new(),
+        last: HashMap::new(),
+        wanted: Some(Default::default()),
+        stopped: stopped.clone(),
+    }));
+    // Every streamed price comes through one channel and is handed on the
+    // moment it arrives (`hand_on`); each source runs on a thread of its
+    // own, so a slow one (Yahoo taking seconds to answer) never holds up
+    // the others' prices (issue #52).
+    let (tx, rx) = unbounded();
+    let snap: crate::pricefeed::Snap = Arc::new(daily_snapshot);
+    let mut feeds: HashMap<&'static str, crate::pricefeed::Streams> = HashMap::new();
+    let polled: List = Default::default();
+    let mut polling = false;
+    let mut current: Vec<String> = Vec::new();
+    let mut set = |symbols: Vec<Symbol>| {
+        let symbols = carry_on(&dir, demo, symbols, &out);
+        let ids: Vec<String> = symbols.iter().map(|s| s.id.clone()).collect();
+        if ids == current {
+            return;
+        }
+        current = ids;
+        let (exprs, plain) = quote_legs(symbols);
+        {
+            let mut q = lock(&q);
+            q.wanted = Some(plain.iter().map(|s| s.id.clone()).collect());
+            // New formulas from legs already quoted, at once.
+            let legs: Vec<String> = exprs.iter().flat_map(|(_, _, l)| l.clone()).collect();
+            q.exprs = exprs;
+            q.formulas(&legs);
+        }
+        if demo {
+            let now = crate::provider::now_ms();
+            let mut q = lock(&q);
+            for s in &plain {
+                let (last, prev) = demo::quote(s);
+                q.send(s.id.clone(), last, prev);
+                // US stocks and funds: pre-market and after-hours prices
+                // beside the regular ones.
+                if opentern_core::calendar::has_extended_hours(s) {
+                    let ext = crate::yahoo::Ext::at(now, last * (1.0 + (last.fract() - 0.5) * 0.03), last);
+                    q.emit(Event::Extended { id: s.id.clone(), ext });
+                }
+            }
+            return;
+        }
+        // The crypto exchanges' streams, one set of connections each.
+        let mut groups: HashMap<&'static str, Vec<Symbol>> = HashMap::new();
+        let mut asked: Vec<Symbol> = Vec::new();
+        for s in plain {
+            match crate::pricefeed::feed_of(&s) {
+                Some(f) => groups.entry(f).or_default().push(s),
+                None => asked.push(s),
+            }
+        }
+        feeds.retain(|name, _| groups.contains_key(name));
+        for (name, syms) in &groups {
+            if !feeds.contains_key(name) {
+                let Some(feed) = crate::pricefeed::feed(name) else {
+                    continue;
+                };
+                feeds.insert(name, crate::pricefeed::Streams::new(feed, snap.clone(), tx.clone()));
+            }
+            if let Some(f) = feeds.get_mut(name) {
+                f.set(syms);
+            }
+        }
+        // The rest are asked for: Yahoo's symbols, and the keyed providers'
+        // (Alpaca, Upstox, OANDA, …), each on a thread of its own. Which
+        // ones are whose can change while running (keys added or removed),
+        // so both get them all and pick theirs each round.
+        *polled.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(asked);
+        if !polling {
+            polling = true;
+            let (yl, yq, ys) = (polled.clone(), q.clone(), stopped.clone());
+            spawn_named("quote-yahoo", move || yahoo_quotes(&yl, &yq, &ys));
+            let (kl, kq, ks) = (polled.clone(), q.clone(), stopped.clone());
+            spawn_named("quote-keyed", move || keyed_quotes(&kl, &kq, &ks));
+        }
+    };
+    hand_on(&q, &rx, &mut || {
+        loop {
+            match cmds.try_recv() {
+                Ok(QuoteCmd::Set(symbols)) => set(symbols),
+                Err(crossbeam_channel::TryRecvError::Empty) => return false,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => return true,
+            }
+        }
+    });
+}
+
+/// Formulas (custom indices too) and the plain symbols to follow: every
+/// symbol not a formula, and every formula's legs.
+type Formulas = Vec<(String, crate::expr::Expr, Vec<String>)>;
+
+fn quote_legs(symbols: Vec<Symbol>) -> (Formulas, Vec<Symbol>) {
     let mut exprs = Vec::new();
     let mut plain: Vec<Symbol> = Vec::new();
     for s in symbols {
@@ -1607,124 +1755,106 @@ fn quote_worker(symbols: Vec<Symbol>, demo: bool, cmds: Receiver<Cmd>, out: Out)
             }
         }
     }
-    let q = std::cell::RefCell::new(Quoter {
-        out,
-        exprs,
-        last: HashMap::new(),
-    });
-    // US stocks and funds: pre-market and after-hours prices beside the
-    // regular ones.
-    let us: Vec<(String, String)> = plain
-        .iter()
-        .filter(|s| opentern_core::calendar::has_extended_hours(s))
-        .map(|s| (s.id.clone(), crate::yahoo::ticker(&s.id)))
-        .collect();
-    if demo {
-        let now = crate::provider::now_ms();
-        for s in &plain {
-            let (last, prev) = demo::quote(s);
-            q.borrow_mut().send(s.id.clone(), last, prev);
-            if us.iter().any(|(id, _)| *id == s.id) {
-                let ext = crate::yahoo::Ext::at(now, last * (1.0 + (last.fract() - 0.5) * 0.03), last);
-                q.borrow().out.send(Event::Extended { id: s.id.clone(), ext });
-            }
-        }
-        return;
+    (exprs, plain)
+}
+
+/// Sets its flag when dropped: the quote worker's threads stop with it,
+/// even if it panics.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
-    // Binance spot: one combined stream. Perpetuals stream on their own.
-    let (crypto, others): (Vec<_>, Vec<_>) = plain
-        .into_iter()
-        .partition(|s| s.id.starts_with("BINANCE:") && !crate::binance::is_perp(s));
-    let pairs: Vec<String> = crypto.iter().map(|s| s.ticker().to_string()).collect();
+}
+
+fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(f);
+}
+
+/// The quoter, whichever thread holds it last (a panic there leaves the
+/// last prices as they were, still good).
+fn lock(q: &Mutex<Quoter>) -> std::sync::MutexGuard<'_, Quoter> {
+    q.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hands streamed prices on as they arrive, with the formulas using them,
+/// until `stop`.
+fn hand_on(q: &Mutex<Quoter>, rx: &Receiver<(String, f64, f64)>, stop: &mut dyn FnMut() -> bool) {
+    use crossbeam_channel::RecvTimeoutError;
+    while !stop() {
+        let first = match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(item) => item,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+        let mut q = lock(q);
+        let mut changed: Vec<String> = Vec::new();
+        for (id, last, prev) in std::iter::once(first).chain(rx.try_iter()) {
+            if !changed.contains(&id) {
+                changed.push(id.clone());
+            }
+            q.set(id, last, prev);
+        }
+        q.formulas(&changed);
+    }
+}
+
+/// Yahoo's symbols among the list: asked for in batches at their
+/// markets' pace (`YahooQuotes`), until `stopped`. The list can change
+/// between rounds; each symbol's last ask is kept.
+fn yahoo_quotes(list: &List, q: &Mutex<Quoter>, stopped: &AtomicBool) {
+    let yahoo = Yahoo::default();
     let mut yq = YahooQuotes {
-        syms: others.clone(),
+        syms: Arc::default(),
         tried: HashMap::new(),
         seen: HashMap::new(),
         round: None,
     };
-    let yahoo = Yahoo::default();
-    let (pair_tx, pair_rx) = unbounded();
-    let mut pair_streams = PairStreams::default();
-    let mut keyed_poll: Option<Instant> = None;
-    // When each keyed symbol's quote was last asked for (ms).
-    let mut keyed_tried: HashMap<String, i64> = HashMap::new();
-    let mut backoff = Duration::from_secs(1);
-    loop {
-        let mut poll_yahoo = |keyed_poll: &mut Option<Instant>| {
-            yq.poll(&yahoo, &q);
-            // Bybit, OKX, Coinbase and Kraken pairs: live, from their streams.
-            let streamed: Vec<String> = pair_rx
-                .try_iter()
-                .map(|(id, last, prev): (String, f64, f64)| {
-                    q.borrow_mut().set(id.clone(), last, prev);
-                    id
-                })
-                .collect();
-            if !streamed.is_empty() {
-                q.borrow().formulas(&streamed);
-            }
-            if keyed_poll.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
-                *keyed_poll = Some(Instant::now());
-                for s in others.iter().filter(|s| streams_quotes(s)) {
-                    pair_streams.start(s, &pair_tx);
-                }
-            }
-            // Keyed providers' symbols (Alpaca, Upstox, …): two daily bars,
-            // as often as the provider's limits allow while the market
-            // trades (`keyed_due`).
-            let now = crate::provider::now_ms();
-            for s in others.iter().filter(|s| !yahoo_routed(s) && !streams_quotes(s)) {
-                if !keyed_due(s, keyed_tried.get(&s.id).copied(), now) {
-                    continue;
-                }
-                keyed_tried.insert(s.id.clone(), now);
-                if let Some((last, prev)) = daily_quote(s) {
-                    q.borrow_mut().send(s.id.clone(), last, prev);
-                }
-            }
-        };
-        if pairs.is_empty() {
-            poll_yahoo(&mut keyed_poll);
-            for _ in 0..10 {
-                if stop(&cmds) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            continue;
-        }
-        let mut stopped = false;
-        let started = Instant::now();
-        let _ = binance::stream_quotes(&pairs, &mut |item| {
-            if let Some((pair, last, open)) = item {
-                q.borrow_mut().send(format!("BINANCE:{pair}"), last, open);
-            }
-            poll_yahoo(&mut keyed_poll);
-            if stop(&cmds) {
-                stopped = true;
-                return false;
-            }
-            true
-        });
-        if stopped {
-            return;
-        }
-        if started.elapsed() > Duration::from_secs(60) {
-            backoff = Duration::from_secs(1);
-        }
-        // Stocks keep their quotes while Binance is unreachable (they used
-        // to freeze until it answered again).
-        poll_yahoo(&mut keyed_poll);
-        let until = Instant::now() + backoff;
-        while Instant::now() < until {
-            if stop(&cmds) {
+    while !stopped.load(Ordering::Relaxed) {
+        yq.syms = list.read().unwrap_or_else(|e| e.into_inner()).clone();
+        yq.poll(&yahoo, q);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The keyed providers' symbols among `syms` (Alpaca, Upstox, OANDA, …):
+/// two daily bars each, as often as the provider's limits allow while the
+/// market trades (`keyed_due`), until `stopped`.
+fn keyed_quotes(list: &List, q: &Mutex<Quoter>, stopped: &AtomicBool) {
+    // When each symbol's quote was last asked for (ms), kept across lists.
+    let mut tried: HashMap<String, i64> = HashMap::new();
+    while !stopped.load(Ordering::Relaxed) {
+        let syms = list.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let now = crate::provider::now_ms();
+        for s in syms.iter().filter(|s| !yahoo_routed(s)) {
+            if stopped.load(Ordering::Relaxed) {
                 return;
             }
-            poll_yahoo(&mut keyed_poll);
-            std::thread::sleep(Duration::from_millis(200));
+            if !keyed_due(s, tried.get(&s.id).copied(), now) {
+                continue;
+            }
+            tried.insert(s.id.clone(), now);
+            if let Some((last, prev)) = daily_quote(s) {
+                lock(q).send(s.id.clone(), last, prev);
+            }
         }
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// What an open interest search is for: the query without its "_OI", " OI"
+/// or " OPEN INTEREST" (uppercase already).
+fn oi_query(q: &str) -> Option<String> {
+    let base = q
+        .strip_suffix("_OI")
+        .or_else(|| q.strip_suffix(" OPEN INTEREST"))
+        .or_else(|| q.strip_suffix(" OI"))?
+        .trim();
+    (!base.is_empty()).then(|| base.to_string())
 }
 
 /// Ranks a symbol against a query: lower is better, None is no match. A
@@ -1934,10 +2064,9 @@ fn loose_rank(s: &Symbol, t: &str, d: &str, q: &str) -> Option<u32> {
 /// waiting (the agent's lookups); below it only the latest is (typing).
 pub const SEARCH_ALL: u64 = 1 << 40;
 
-/// The exchanges' symbol lists are fetched again after a day; sooner
-/// (but not more than every half hour) once a search found a new coin.
-const LISTS_DAY: i64 = 86_400_000;
-const LISTS_SOON: i64 = 1_800_000;
+/// Not a search: the keys changed, so the keyed symbol lists are fetched
+/// at once rather than at the next search.
+const KEYS_CHANGED: u64 = u64::MAX;
 
 /// Binance pairs worth asking about when a search found no coin for `q`:
 /// the query as a pair, and its USDT pair. Nothing for queries that can't
@@ -1992,6 +2121,17 @@ fn with_hyperliquid(known: &[Symbol], hits: &mut Vec<(u32, Symbol)>) {
     }
 }
 
+/// Exchanges whose listings Yahoo's search finds (stocks, funds, pairs).
+const YAHOO_EXCHANGES: [&str; 6] = ["NASDAQ", "NYSE", "AMEX", "NSE", "BSE", "FX"];
+
+/// Whether a search under `f` asks Yahoo: anything but coins, on any
+/// exchange or one of Yahoo's.
+fn asks_yahoo(f: &SearchFilter) -> bool {
+    f.kind != Some(opentern_core::AssetKind::Crypto)
+        && f.perp.is_none()
+        && (f.exchanges.is_empty() || f.exchanges.iter().any(|e| YAHOO_EXCHANGES.contains(&e.as_str())))
+}
+
 /// How many symbols an exchange's prefix alone lists ("BINANCE:").
 const BROWSE: usize = 500;
 
@@ -2001,10 +2141,11 @@ const MAJORS: [&str; 24] = [
     "DOT", "SHIB", "UNI", "NEAR", "APT", "AAVE", "PEPE", "ETC",
 ];
 
-/// An exchange's known symbols for its prefix alone: the major coins
-/// first (each one's USDT, USDC, then USD pair, spot before perpetual),
-/// then the rest by ticker.
-fn browse(known: &[Symbol], exchange: &str) -> Vec<Symbol> {
+/// The picked exchanges' known symbols (an exchange's prefix alone, or
+/// exchanges picked with nothing typed): the major coins first (each one's
+/// USDT, USDC, then USD pair, spot before perpetual), then the rest by
+/// ticker.
+fn browse(known: &[Symbol], f: &SearchFilter) -> Vec<Symbol> {
     let quotes = ["USDT", "USDC", "USD"];
     let key = |s: &Symbol| {
         let t = s.ticker().to_uppercase();
@@ -2029,62 +2170,24 @@ fn browse(known: &[Symbol], exchange: &str) -> Vec<Symbol> {
     };
     let mut list: Vec<(_, Symbol)> = known
         .iter()
-        .filter(|s| s.exchange() == exchange)
+        .filter(|s| !f.exchanges.is_empty() && f.admits(s))
         .map(|s| (key(s), s.clone()))
         .collect();
     list.sort_by(|a, b| a.0.cmp(&b.0));
     list.into_iter().take(BROWSE).map(|(_, s)| s).collect()
 }
 
-fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out) {
+fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String, SearchFilter)>, out: Out) {
     let cache = Cache::open(&dir).ok();
-    // The exchanges' symbol lists refresh daily on their own thread, so a
-    // search never waits for five downloads (OKX alone can time out). A
-    // search that finds no coin also asks Binance about it right away, so
-    // a new listing shows up the day it lists.
+    // The symbol lists refresh on their own threads (`lists`), so a search
+    // never waits for their downloads (OKX alone can time out). A search
+    // that finds no coin also asks Binance about it right away, so a new
+    // listing shows up the day it lists.
     let (fresh_tx, fresh_rx) = crossbeam_channel::bounded::<()>(1);
-    let refreshing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let refresh = |cache: &Option<Cache>, within: i64| {
-        let stale = cache.as_ref().is_some_and(|c| {
-            c.meta(LISTS_AT)
-                .and_then(|t| t.parse::<i64>().ok())
-                .is_none_or(|t| crate::provider::now_ms() - t > within)
-        });
-        if !stale || demo || refreshing.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        let dir = dir.clone();
-        let fresh_tx = fresh_tx.clone();
-        let refreshing = refreshing.clone();
-        let _ = std::thread::Builder::new().name("symbol-lists".into()).spawn(move || {
-            if let Ok(c) = Cache::open(&dir) {
-                let lists: [(&str, crate::provider::Result<Vec<Symbol>>); 9] = [
-                    ("binance", Binance::default().symbols()),
-                    ("bybit", crate::bybit::Bybit::default().symbols()),
-                    ("okx", crate::okx::Okx::default().symbols()),
-                    ("coinbase", crate::coinbase::Coinbase::default().symbols()),
-                    ("kraken", crate::kraken::Kraken::default().symbols()),
-                    ("binance_perp", Binance::perp().perps()),
-                    ("bybit_perp", crate::bybit::Bybit::perp().perps()),
-                    ("okx_perp", crate::okx::Okx::default().perps()),
-                    ("hyperliquid_perp", crate::hyperliquid::Hyperliquid::default().perps()),
-                ];
-                let mut any = false;
-                for (source, list) in lists {
-                    if let Ok(list) = list {
-                        let _ = c.save_symbols(source, &list);
-                        any = true;
-                    }
-                }
-                if any {
-                    let _ = c.set_meta(LISTS_AT, &crate::provider::now_ms().to_string());
-                    let _ = fresh_tx.try_send(());
-                }
-            }
-            refreshing.store(false, std::sync::atomic::Ordering::SeqCst);
-        });
-    };
-    refresh(&cache, LISTS_DAY);
+    let mut lists = crate::lists::Lists::new(dir.clone(), demo, fresh_tx, || {
+        creds().read().unwrap_or_else(|e| e.into_inner()).clone()
+    });
+    lists.refresh(&cache, Some(crate::lists::DAY), false);
     let mut checked = std::time::Instant::now();
     // Coins asked of Binance that it didn't have, and when.
     let mut missed: HashMap<String, std::time::Instant> = HashMap::new();
@@ -2112,12 +2215,15 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
     struct Job {
         seq: u64,
         q: String,
+        f: SearchFilter,
         hits: Vec<(u32, Symbol)>,
         coins: Vec<(String, Option<Symbol>)>,
         found: Option<Vec<Symbol>>,
     }
     let (net_tx, net_rx) = crossbeam_channel::unbounded::<Job>();
-    let start = |seq: u64, q: String, want_ex: Option<String>, hits: Vec<(u32, Symbol)>, asks: Vec<String>| {
+    let start = |seq: u64, q: String, f: SearchFilter, hits: Vec<(u32, Symbol)>, asks: Vec<String>| {
+        // One exchange, typed or picked, has its own lookups (B3, IBKR).
+        let want_ex = (f.exchanges.len() == 1).then(|| f.exchanges[0].clone());
         let net_tx = net_tx.clone();
         let _ = std::thread::Builder::new().name("symbol-search".into()).spawn(move || {
             let (coins, found) = std::thread::scope(|s| {
@@ -2128,9 +2234,7 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
                             .collect::<Vec<_>>()
                     })
                 });
-                let found = if !demo && want_ex.is_none() {
-                    Yahoo::default().search(&q).ok()
-                } else if !demo && want_ex.as_deref() == Some(opentern_core::b3::EXCHANGE) {
+                let found = if !demo && want_ex.as_deref() == Some(opentern_core::b3::EXCHANGE) {
                     // "BMFBOVESPA:ITSA" searches Yahoo for B3 listings only.
                     let mut found: Vec<Symbol> = Yahoo::default()
                         .search(&q)
@@ -2150,6 +2254,15 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
                         found.push(s);
                     }
                     Some(found)
+                } else if !demo && want_ex.as_deref() == Some("IBKR") {
+                    // "IBKR:VOD" asks the gateway, when one is set up.
+                    let url = creds().read().unwrap_or_else(|e| e.into_inner()).ibkr.clone();
+                    url.and_then(|u| crate::ibkr::Ibkr::new(&u).search(&q).ok())
+                } else if !demo && asks_yahoo(&f) {
+                    Yahoo::default()
+                        .search(&q)
+                        .ok()
+                        .map(|l| l.into_iter().filter(|s| f.admits(s)).collect())
                 } else {
                     None
                 };
@@ -2158,13 +2271,15 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
             let _ = net_tx.send(Job {
                 seq,
                 q,
+                f,
                 hits,
                 coins,
                 found,
             });
         });
     };
-    let sorted = |mut hits: Vec<(u32, Symbol)>| -> Vec<Symbol> {
+    let sorted = |mut hits: Vec<(u32, Symbol)>, f: &SearchFilter| -> Vec<Symbol> {
+        hits.retain(|(_, s)| f.admits(s));
         hits.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then(exchange_rank(a.1.exchange()).cmp(&exchange_rank(b.1.exchange())))
@@ -2172,20 +2287,32 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
         });
         hits.into_iter().take(60).map(|(_, s)| s).collect()
     };
-    type Waiting = (u64, String, Option<String>, Vec<(u32, Symbol)>, Vec<String>);
+    type Waiting = (u64, String, SearchFilter, Vec<(u32, Symbol)>, Vec<String>);
     // A typed search's network part is running; the latest one waiting.
     let mut busy = false;
     let mut waiting: Option<Waiting> = None;
-    let mut queue: std::collections::VecDeque<(u64, String)> = Default::default();
+    let mut queue: std::collections::VecDeque<(u64, String, SearchFilter)> = Default::default();
+    // The last typed search, to answer again when a list arrives within
+    // a minute of it (the results just shown were computed without it).
+    let mut last: Option<(u64, String, SearchFilter, std::time::Instant)> = None;
     loop {
         crossbeam_channel::select! {
             recv(rx) -> r => {
                 let Ok(r) = r else { break };
                 queue.push_back(r);
             }
+            recv(fresh_rx) -> f => {
+                let Ok(()) = f else { continue };
+                known = load(&cache);
+                if let Some((seq, q, f, at)) = last.take()
+                    && at.elapsed() < std::time::Duration::from_secs(60)
+                {
+                    queue.push_back((seq, q, f));
+                }
+            }
             recv(net_rx) -> j => {
                 let Ok(j) = j else { continue };
-                let Job { seq, q, mut hits, coins, found } = j;
+                let Job { seq, q, f, mut hits, coins, found } = j;
                 let mut new_coin = false;
                 for (t, got) in coins {
                     match got {
@@ -2203,11 +2330,14 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
                 }
                 if new_coin {
                     // The other exchanges may list it too: fetch their lists again.
-                    refresh(&cache, LISTS_SOON);
+                    lists.refresh(&cache, Some(crate::lists::SOON), true);
                 }
                 if let Some(found) = found {
                     for s in found {
-                        if !hits.iter().any(|(_, h)| h.id == s.id)
+                        // IBKR's answer replaces the "as typed" guess.
+                        if let Some(h) = hits.iter_mut().find(|(_, h)| h.id == s.id && h.exchange() == "IBKR") {
+                            h.1 = s;
+                        } else if !hits.iter().any(|(_, h)| h.id == s.id)
                             && let Some(r) = rank(&s, &q).or(Some(80))
                         {
                             hits.push((r, s));
@@ -2215,12 +2345,12 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
                     }
                 }
                 with_hyperliquid(&known, &mut hits);
-                out.send(Event::Search { seq, results: sorted(hits), done: true });
+                out.send(Event::Search { seq, results: sorted(hits, &f), done: true });
                 if seq < SEARCH_ALL {
                     busy = false;
-                    if let Some((seq, q, ex, hits, asks)) = waiting.take() {
+                    if let Some((seq, q, f, hits, asks)) = waiting.take() {
                         busy = true;
-                        start(seq, q, ex, hits, asks);
+                        start(seq, q, f, hits, asks);
                     }
                 }
                 continue;
@@ -2229,23 +2359,31 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
         // Typing in the search box: only the latest query matters. Lookups
         // numbered from `SEARCH_ALL` (the agent's) all get answers.
         queue.extend(rx.try_iter());
-        if let Some(last) = queue.iter().rposition(|(s, _)| *s < SEARCH_ALL) {
+        if let Some(last) = queue.iter().rposition(|(s, _, _)| *s < SEARCH_ALL) {
             let mut k = 0;
-            queue.retain(|(s, _)| {
+            queue.retain(|(s, _, _)| {
                 k += 1;
                 *s >= SEARCH_ALL || k - 1 == last
             });
         }
         while let Some(req) = queue.pop_front() {
             // A window left open for days still gets each day's lists.
-            if checked.elapsed() > std::time::Duration::from_secs(600) {
+            // A key set or changed is fetched for at once.
+            let due = (checked.elapsed() > std::time::Duration::from_secs(600)).then(|| {
                 checked = std::time::Instant::now();
-                refresh(&cache, LISTS_DAY);
+                crate::lists::DAY
+            });
+            lists.refresh(&cache, due, false);
+            if req.0 == KEYS_CHANGED {
+                continue;
             }
             if fresh_rx.try_recv().is_ok() {
                 known = load(&cache);
             }
-            let (seq, query) = req;
+            let (seq, query, filter) = req;
+            if seq < SEARCH_ALL {
+                last = Some((seq, query.clone(), filter.clone(), std::time::Instant::now()));
+            }
             if crate::expr::is_expr(&query) {
                 // A formula: offer it as the first result.
                 let results = crate::expr::symbol(&query, &known).into_iter().collect();
@@ -2257,16 +2395,23 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
                 continue;
             }
             let q = query.trim().to_uppercase();
-            // "OKX:BTC" searches one exchange.
-            let (want_ex, q) = match q.split_once(':') {
-                Some((e, t)) => (Some(e.trim().to_string()), t.trim().to_string()),
-                None => (None, q),
+            // "OKX:BTC" searches one exchange (whatever the filter's).
+            let (exchanges, q) = match q.split_once(':') {
+                Some((e, t)) => (vec![e.trim().to_string()], t.trim().to_string()),
+                None => (filter.exchanges.clone(), q),
             };
+            // One exchange, typed or picked: OANDA and IBKR take it as typed.
+            let want_ex = (exchanges.len() == 1).then(|| exchanges[0].clone());
+            let f = SearchFilter { exchanges, ..filter };
             if q.is_empty() {
-                // "HYPERLIQUID:" alone lists that exchange's symbols.
-                let results = match &want_ex {
-                    Some(e) => browse(&known, e),
-                    None => opentern_core::starter_watchlist(),
+                // "HYPERLIQUID:" alone (or exchanges picked) lists their symbols.
+                let results = if f.exchanges.is_empty() {
+                    opentern_core::starter_watchlist()
+                        .into_iter()
+                        .filter(|s| f.admits(s))
+                        .collect()
+                } else {
+                    browse(&known, &f)
                 };
                 out.send(Event::Search {
                     seq,
@@ -2275,11 +2420,26 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
                 });
                 continue;
             }
+            // "BTCUSDT.P_OI", "BTC OI", "SOL open interest": the open
+            // interest of the perpetuals the rest finds.
+            if let Some(base) = oi_query(&q) {
+                let hits: Vec<(u32, Symbol)> = known
+                    .iter()
+                    .filter(|s| opentern_core::OI_EXCHANGES.contains(&s.exchange()) && s.ticker().ends_with(".P"))
+                    .filter_map(|s| Some((rank(s, &base)?, opentern_core::open_interest(s))))
+                    .collect();
+                out.send(Event::Search {
+                    seq,
+                    results: sorted(hits, &f),
+                    done: true,
+                });
+                continue;
+            }
             // OANDA's spot commodities only once there's a key to chart them.
             let oanda = creds().read().unwrap_or_else(|e| e.into_inner()).oanda.is_some();
             let mut hits: Vec<(u32, Symbol)> = known
                 .iter()
-                .filter(|s| want_ex.as_deref().is_none_or(|e| s.exchange() == e))
+                .filter(|s| f.admits(s))
                 .filter(|s| oanda || s.exchange() != "OANDA")
                 .filter_map(|s| Some((rank(s, &q)?, s.clone())))
                 .collect();
@@ -2316,7 +2476,10 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
                 ));
             }
             // No coin by that name yet: perhaps it listed today.
-            let asks: Vec<String> = if !demo && want_ex.as_deref().is_none_or(|e| e == "BINANCE") {
+            let binance_spot = (f.exchanges.is_empty() || f.exchanges.iter().any(|e| e == "BINANCE"))
+                && f.kind.is_none_or(|k| k == opentern_core::AssetKind::Crypto)
+                && f.perp != Some(true);
+            let asks: Vec<String> = if !demo && binance_spot {
                 coin_lookups(&q, &hits.iter().map(|(_, s)| s).collect::<Vec<_>>())
                     .into_iter()
                     .filter(|t| {
@@ -2328,26 +2491,28 @@ fn search_worker(dir: PathBuf, demo: bool, rx: Receiver<(u64, String)>, out: Out
             } else {
                 Vec::new()
             };
-            if want_ex.is_none() {
+            if f.exchanges.is_empty() || f.exchanges.iter().any(|e| e == "HYPERLIQUID") {
                 with_hyperliquid(&known, &mut hits);
             }
-            let network =
-                !asks.is_empty() || (!demo && want_ex.as_deref().is_none_or(|e| e == opentern_core::b3::EXCHANGE));
+            let ibkr =
+                want_ex.as_deref() == Some("IBKR") && creds().read().unwrap_or_else(|e| e.into_inner()).ibkr.is_some();
+            let network = !asks.is_empty()
+                || (!demo && (ibkr || want_ex.as_deref() == Some(opentern_core::b3::EXCHANGE) || asks_yahoo(&f)));
             out.send(Event::Search {
                 seq,
-                results: sorted(hits.clone()),
+                results: sorted(hits.clone(), &f),
                 done: !network,
             });
             if !network {
                 continue;
             }
             if seq >= SEARCH_ALL {
-                start(seq, q, want_ex, hits, asks);
+                start(seq, q, f, hits, asks);
             } else if busy {
-                waiting = Some((seq, q, want_ex, hits, asks));
+                waiting = Some((seq, q, f, hits, asks));
             } else {
                 busy = true;
-                start(seq, q, want_ex, hits, asks);
+                start(seq, q, f, hits, asks);
             }
         }
     }
@@ -2369,6 +2534,117 @@ mod tests {
             min_qty: 0.0,
             timezone: "UTC".into(),
         }
+    }
+
+    /// A slow source (Yahoo taking seconds to answer) holds up no streamed
+    /// price: each is handed on as it comes, formulas mixing the two follow
+    /// both, the worker stops at once when told to, and a source still
+    /// busy then sends nothing after (issue #52). Waits on events, not on
+    /// timings, so a slow machine can't fail it.
+    #[test]
+    fn a_slow_source_holds_up_no_streamed_price() {
+        let (etx, erx) = unbounded();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (e, legs) = crate::expr::parse("BINANCE:BTCUSDT/NASDAQ:AAPL").unwrap();
+        let q = Arc::new(Mutex::new(Quoter {
+            out: Out {
+                tx: etx,
+                wake: Arc::new(|| {}),
+            },
+            exprs: vec![("F".into(), e, legs)],
+            last: HashMap::new(),
+            wanted: None,
+            stopped: stopped.clone(),
+        }));
+        let (tx, rx) = unbounded();
+        // A stream ticking every 10 ms…
+        let ticking = Arc::new(AtomicBool::new(true));
+        let ticker = {
+            let (tx, ticking) = (tx.clone(), ticking.clone());
+            std::thread::spawn(move || {
+                let mut p = 100.0;
+                while ticking.load(Ordering::Relaxed) {
+                    let _ = tx.send(("BINANCE:BTCUSDT".to_string(), p, 99.0));
+                    p += 1.0;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        // …and a poll stuck on its reply until `answer` lets it go.
+        let (answer, answered) = unbounded::<f64>();
+        let slow = {
+            let q = q.clone();
+            std::thread::spawn(move || {
+                for price in answered {
+                    lock(&q).send("NASDAQ:AAPL".into(), price, 190.0);
+                }
+            })
+        };
+        let (ctx, crx) = unbounded();
+        let main = {
+            let q = q.clone();
+            std::thread::spawn(move || {
+                hand_on(&q, &rx, &mut || crx.try_iter().any(|c| matches!(c, Cmd::Stop)));
+            })
+        };
+        type Quotes = [(String, f64)];
+        // Takes quotes until `done` (20 s at most: a slow machine is fine).
+        fn wait_for(erx: &Receiver<Event>, seen: &mut Vec<(String, f64)>, what: &str, done: &dyn Fn(&Quotes) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(seen) {
+                assert!(Instant::now() < deadline, "{what}: {seen:?}");
+                if let Ok(Event::Quote { id, last, .. }) = erx.recv_timeout(Duration::from_millis(50)) {
+                    seen.push((id, last));
+                }
+            }
+        }
+        let mut seen: Vec<(String, f64)> = Vec::new();
+        let count = |v: &[(String, f64)], id: &str| v.iter().filter(|(i, _)| i == id).count();
+        // While the poll is stuck, streamed prices keep coming.
+        wait_for(&erx, &mut seen, "streamed prices while the poll waits", &|v| {
+            count(v, "BINANCE:BTCUSDT") >= 20
+        });
+        assert_eq!(count(&seen, "NASDAQ:AAPL"), 0);
+        // Its answer comes in, and the formula follows both legs.
+        answer.send(200.0).unwrap();
+        wait_for(&erx, &mut seen, "the poll's answer", &|v| count(v, "NASDAQ:AAPL") == 1);
+        let at = seen.len();
+        wait_for(&erx, &mut seen, "the formula", &|v| {
+            v[at..].iter().any(|(i, _)| i == "F")
+        });
+        ticking.store(false, Ordering::Relaxed);
+        ticker.join().unwrap();
+        // Everything the stream sent is handed on: the last formula is the
+        // last BTC price over AAPL's.
+        std::thread::sleep(Duration::from_millis(300));
+        seen.extend(erx.try_iter().filter_map(|e| match e {
+            Event::Quote { id, last, .. } => Some((id, last)),
+            _ => None,
+        }));
+        let last = |id: &str| seen.iter().rev().find(|(i, _)| i == id).unwrap().1;
+        let (btc, f) = (last("BINANCE:BTCUSDT"), last("F"));
+        assert!((f - btc / 200.0).abs() < 1e-9, "{f} vs {btc} / 200");
+        // Told to stop, it does (it looks at least every 200 ms).
+        ctx.send(Cmd::Stop).unwrap();
+        let asked = Instant::now();
+        main.join().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+        // The worker's flag silences a source still busy when it stopped.
+        drop(StopOnDrop(stopped.clone()));
+        answer.send(1.0).unwrap();
+        drop(answer);
+        slow.join().unwrap();
+        assert!(erx.try_iter().next().is_none(), "sent after the worker stopped");
+    }
+
+    /// A cached bar stamped ahead of this computer's clock is up to date,
+    /// not billions of bars behind (issue #52).
+    #[test]
+    fn a_bar_from_the_future_is_not_behind() {
+        let m = Timeframe::parse("1m").unwrap();
+        let now = crate::provider::now_ms();
+        assert_eq!(bars_behind(now + 5 * 60_000, m), 0);
+        assert_eq!(bars_behind(now - 10 * 60_000 - 1, m), 10);
     }
 
     /// Keyed quotes follow market hours: at the provider's pace while it
@@ -2472,6 +2748,7 @@ mod tests {
             high: c,
             low: c,
             close: c,
+            quote_volume: None,
             volume: 1.0,
         };
         let cached = vec![bar(1, 200.0), bar(2, 202.0), bar(3, 204.0), bar(4, 206.0)];
@@ -2574,7 +2851,11 @@ mod tests {
             "OKX:BTCUSDT",
         ];
         let known: Vec<Symbol> = ids.iter().map(|id| Symbol::bare(id)).collect();
-        let got = |e: &str| browse(&known, e).into_iter().map(|s| s.id).collect::<Vec<_>>();
+        let on = |e: &[&str]| SearchFilter {
+            exchanges: e.iter().map(|e| e.to_string()).collect(),
+            ..SearchFilter::default()
+        };
+        let got = |e: &str| browse(&known, &on(&[e])).into_iter().map(|s| s.id).collect::<Vec<_>>();
         assert_eq!(
             got("HYPERLIQUID"),
             [
@@ -2595,6 +2876,27 @@ mod tests {
             ]
         );
         assert!(got("KRAKEN").is_empty());
+        // Two exchanges: both, majors first.
+        let both: Vec<String> = browse(&known, &on(&["OKX", "HYPERLIQUID"]))
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(both[..2], ["OKX:BTCUSDT", "HYPERLIQUID:BTCUSDC.P"]);
+        assert_eq!(both.len(), 6);
+        // An exchange with a type picked: its perpetuals only.
+        let perps = SearchFilter {
+            perp: Some(true),
+            ..on(&["BINANCE"])
+        };
+        let known: Vec<Symbol> = known
+            .into_iter()
+            .map(|s| Symbol {
+                kind: opentern_core::AssetKind::Crypto,
+                ..s
+            })
+            .collect();
+        let ids: Vec<String> = browse(&known, &perps).into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["BINANCE:BTCUSDT.P"]);
     }
 
     /// Hyperliquid's builder-dex markets are found by the asset's name,
@@ -2615,6 +2917,18 @@ mod tests {
         assert!(rank(&eur, "EURUSD").unwrap() < 30);
         assert!(rank(&gold, "XYZ_GOLD").unwrap() < 30);
         assert_eq!(rank(&gold, "SILVER"), None);
+    }
+
+    #[test]
+    fn open_interest_searches() {
+        assert_eq!(oi_query("BTCUSDT.P_OI").as_deref(), Some("BTCUSDT.P"));
+        assert_eq!(oi_query("BTC OI").as_deref(), Some("BTC"));
+        assert_eq!(oi_query("SOL OPEN INTEREST").as_deref(), Some("SOL"));
+        assert_eq!(oi_query("COIN"), None);
+        assert_eq!(oi_query(" OI"), None);
+        // An open interest ticker never carries on as the coin's spot pair.
+        let known = [Symbol::bare("BINANCE:BTCUSDT"), Symbol::bare("BINANCE:ETHUSDT")];
+        assert!(successor(&known, &Symbol::bare("BINANCE:BTCUSDT.P_OI")).is_none());
     }
 
     #[test]
@@ -2750,5 +3064,87 @@ mod tests {
         }
         assert!(got_bars && got_tick);
         hub.send(Request::Close { chart: 1 });
+    }
+
+    /// Scrolling back offline still shows the older bars the cache has
+    /// (issue #70), then stops asking once it has none.
+    #[test]
+    fn more_shows_cached_bars_offline() {
+        struct Down;
+        impl Provider for Down {
+            fn natives(&self) -> Vec<Timeframe> {
+                vec![Timeframe::new(1, opentern_core::Unit::Minute)]
+            }
+            fn latest(&self, _: &Symbol, _: Timeframe, _: usize) -> crate::provider::Result<Vec<Bar>> {
+                Err(Error::Offline)
+            }
+            fn since(&self, _: &Symbol, _: Timeframe, _: i64) -> crate::provider::Result<Vec<Bar>> {
+                Err(Error::Offline)
+            }
+            fn before(&self, _: &Symbol, _: Timeframe, _: i64, _: usize) -> crate::provider::Result<Vec<Bar>> {
+                Err(Error::Offline)
+            }
+            fn stream(&self, _: &Symbol, _: Timeframe, _: &mut dyn FnMut(Live) -> bool) -> crate::provider::Result<()> {
+                Err(Error::Offline)
+            }
+        }
+        let bar = |i: i64| Bar {
+            time: i * 60_000,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 1.0,
+            quote_volume: None,
+        };
+        let dir = std::env::temp_dir().join(format!("opentern-more-offline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tf = Timeframe::new(1, opentern_core::Unit::Minute);
+        let cache = Cache::open(&dir).unwrap();
+        let sym = pair("BINANCE:BTCUSDT");
+        cache.save(&sym.id, tf, &(0..100).map(bar).collect::<Vec<_>>()).unwrap();
+        let (etx, erx) = unbounded();
+        let (_ctx, crx) = unbounded();
+        let mut s = Session {
+            chart: 1,
+            cache_id: sym.id.clone(),
+            symbol: sym,
+            tf,
+            base: tf,
+            tz: TimeZone::UTC,
+            provider: Arc::new(Down),
+            cache: Some(cache),
+            bars: (100..110).map(bar).collect(),
+            complete: false,
+            splits: Vec::new(),
+            cmds: crx,
+            out: Out {
+                tx: etx,
+                wake: Arc::new(|| {}),
+            },
+        };
+        let events = |erx: &Receiver<Event>| {
+            let (mut bars, mut offline) = (None, false);
+            for e in erx.try_iter() {
+                match e {
+                    Event::Bars { bars: b, complete, .. } => {
+                        assert!(!complete);
+                        bars = Some(b.len());
+                    }
+                    Event::Status {
+                        status: Status::Offline(_),
+                        ..
+                    } => offline = true,
+                    _ => {}
+                }
+            }
+            (bars, offline)
+        };
+        s.more();
+        assert_eq!(events(&erx), (Some(110), true), "the cached bars show");
+        s.more();
+        assert_eq!(events(&erx), (None, true), "nothing more to show");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -412,6 +412,35 @@ pub(crate) struct AlertCondDef {
     pub message: String,
 }
 
+/// One of a script's plots, fills or hlines (its index in the study's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Plot(usize),
+    Fill(usize),
+    HLine(usize),
+}
+
+/// How the chart layers a script's visuals, as TradingView does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawOrder {
+    /// `behind_chart` (true unless the script says false): its visuals on
+    /// the main pane go behind the bars.
+    pub behind: bool,
+    /// `explicit_plot_zorder = true`: plots, fills and hlines in the order
+    /// the script makes them, later ones on top. None: fills, then plots,
+    /// then hlines.
+    pub layers: Option<Vec<Layer>>,
+}
+
+impl Default for DrawOrder {
+    fn default() -> Self {
+        DrawOrder {
+            behind: true,
+            layers: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
     pub kind: Kind,
@@ -427,6 +456,8 @@ pub(crate) struct Program {
     /// The hlines' prices and colours, in terms of the inputs.
     pub levels: Vec<(E, Option<E>)>,
     pub fills: Vec<FillDef>,
+    /// How the chart layers the script's visuals.
+    pub draw: DrawOrder,
     pub alertconditions: Vec<AlertCondDef>,
     pub funcs: Vec<Func>,
     pub types: Vec<TypeDef>,
@@ -442,6 +473,9 @@ pub(crate) struct Program {
     pub requests: bool,
     /// Request bodies compiled last (see [`Body::Late`]).
     pub late: Vec<SecBody>,
+    /// The script's top-level variables (name, line, root slot), in the
+    /// order they're written: what the debugger shows.
+    pub vars: Vec<(String, usize, u16)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -709,6 +743,8 @@ struct Cx {
     hlines: Vec<HLineSpec>,
     levels: Vec<(E, Option<E>)>,
     fills: Vec<FillDef>,
+    /// Plots, fills and hlines in the order the script makes them.
+    layers: Vec<Layer>,
     alertconditions: Vec<AlertCondDef>,
     bar_hist: usize,
     limits: [usize; 6],
@@ -787,6 +823,7 @@ pub(crate) fn compile(prog: &ast::Block, version: u8, env: Env, _file: &str) -> 
         hlines: Vec::new(),
         levels: Vec::new(),
         fills: Vec::new(),
+        layers: Vec::new(),
         alertconditions: Vec::new(),
         bar_hist: 1,
         limits: [50, 50, 50, 40, 50, 50],
@@ -822,10 +859,21 @@ pub(crate) fn compile(prog: &ast::Block, version: u8, env: Env, _file: &str) -> 
     };
     let layout = cx.frames.remove(0);
     let late = cx.compile_late()?;
+    let mut vars: Vec<(String, usize, u16)> = cx
+        .root_slots
+        .iter()
+        .map(|((line, name), slot)| (name.clone(), *line, *slot))
+        .collect();
+    vars.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
     if kind == Kind::Strategy {
         // The broker follows this version's rules (margin, exit levels).
         cx.props.insert("pine_version".into(), serde_json::json!(version));
     }
+    let flag = |k: &str| cx.props.get(k).and_then(|v| v.as_bool());
+    let draw = DrawOrder {
+        behind: flag("behind_chart") != Some(false),
+        layers: (flag("explicit_plot_zorder") == Some(true)).then(|| std::mem::take(&mut cx.layers)),
+    };
     Ok(Program {
         kind,
         version,
@@ -839,6 +887,7 @@ pub(crate) fn compile(prog: &ast::Block, version: u8, env: Env, _file: &str) -> 
         hlines: cx.hlines,
         levels: cx.levels,
         fills: cx.fills,
+        draw,
         alertconditions: cx.alertconditions,
         funcs: cx.funcs,
         types: cx.types,
@@ -851,6 +900,7 @@ pub(crate) fn compile(prog: &ast::Block, version: u8, env: Env, _file: &str) -> 
         timeframe_gaps: cx.timeframe_gaps,
         requests: cx.requests,
         late,
+        vars,
     })
 }
 
@@ -1058,29 +1108,10 @@ fn eval_fixed(
     })
 }
 
-/// Matches call arguments to parameter names: positional first, then
-/// named. Returns one entry per parameter.
+/// Matches call arguments to parameter names (`args::bind`): one entry per
+/// parameter.
 fn bind<'a>(fname: &str, params: &[&str], args: &'a [Arg], line: usize) -> R<Vec<Option<&'a Expr>>> {
-    let mut out: Vec<Option<&Expr>> = vec![None; params.len()];
-    let mut pos = 0;
-    for a in args {
-        match &a.name {
-            None => {
-                if pos >= params.len() {
-                    return Err(Error::at(line, format!("Too many arguments for {fname}().")));
-                }
-                out[pos] = Some(&a.value);
-                pos += 1;
-            }
-            Some(n) => match params.iter().position(|p| p == n) {
-                Some(k) => out[k] = Some(&a.value),
-                // Arguments that only matter on TradingView's servers.
-                None if IGNORED_ARGS.contains(&n.as_str()) => {}
-                None => return Err(Error::at(line, format!("{fname}() has no argument called \"{n}\"."))),
-            },
-        }
-    }
-    Ok(out)
+    crate::args::bind(fname, params, args.iter().map(|a| (a.name.as_deref(), &a.value))).map_err(|m| Error::at(line, m))
 }
 
 pub(crate) const IGNORED_ARGS: &[&str] = &[
@@ -2115,6 +2146,9 @@ impl Cx {
                     | "str.replace_all" | "str.substring" | "str.trim" | "str.repeat" | "str.format_time"
                     | "str.match" | "array.join" => "string",
                     "input.color" | "color.new" | "color.rgb" | "color.from_gradient" => "color",
+                    "chart.point.from_index" | "chart.point.from_time" | "chart.point.now" | "chart.point.copy" => {
+                        "chart.point"
+                    }
                     "input" => {
                         let defval = args
                             .iter()
@@ -3055,6 +3089,11 @@ impl Cx {
             }
             args = &own;
         }
+        if let Some(points) = natives::point_names(def.name)
+            && self.takes_points(points, args)
+        {
+            return self.point_args(def, points, args);
+        }
         let bound = bind(def.name, def.params, args, self.line)?;
         let given: Vec<bool> = bound.iter().map(|b| b.is_some()).collect();
         if let Some(k) = natives::missing(def, &given) {
@@ -3077,6 +3116,53 @@ impl Cx {
                 .fold(0i64, |m, (k, _)| m | (1 << k));
             out.push(E::K(V::Int(mask)));
         }
+        // A point may still turn up first at run time (from a function, say):
+        // the drawing then needs to know which arguments were positional.
+        if natives::point_names(def.name).is_some() {
+            let positional = args.iter().filter(|a| a.name.is_none()).count();
+            out.push(E::K(V::Int(positional as i64)));
+        }
+        Ok(out)
+    }
+
+    /// Whether a drawing constructor call is its `chart.point` version: a
+    /// point named, or a first argument known to be a point. When neither
+    /// tells, a coordinate named means the coordinates' version, and
+    /// otherwise the drawing decides when it sees its first argument.
+    fn takes_points(&self, points: &[&str], args: &[Arg]) -> bool {
+        let first = args.first().filter(|a| a.name.is_none());
+        args.iter()
+            .any(|a| a.name.as_deref().is_some_and(|n| points.contains(&n)))
+            || first.and_then(|a| self.infer(&a.value)).as_deref() == Some("chart.point")
+    }
+
+    /// The `chart.point` version's arguments, bound to its own parameters
+    /// and laid out in the coordinates' order (`natives::POINTS_LAID_OUT`):
+    /// the points first, the coordinates they replace empty, the rest in
+    /// their slots.
+    fn point_args(&mut self, def: &NatDef, points: &[&str], args: &[Arg]) -> R<Vec<E>> {
+        let np = points.len();
+        let params: Vec<&str> = points.iter().chain(&def.params[2 * np..]).copied().collect();
+        let bound = bind(def.name, &params, args, self.line)?;
+        if let Some(k) = bound[..np].iter().position(Option::is_none) {
+            return Err(self.err(format!("{}() needs a value for \"{}\".", def.name, points[k])));
+        }
+        let mut out = Vec::with_capacity(def.params.len() + 2);
+        let mut mask = 0i64;
+        for (k, b) in bound.into_iter().enumerate() {
+            if k == np {
+                out.extend((0..np).map(|_| E::K(V::Na)));
+            }
+            match b {
+                Some(e) => out.push(self.expr(e)?),
+                None => {
+                    mask |= 1 << out.len();
+                    out.push(E::K(V::Na));
+                }
+            }
+        }
+        out.push(E::K(V::Int(mask)));
+        out.push(E::K(V::Int(natives::POINTS_LAID_OUT)));
         Ok(out)
     }
 
@@ -3190,11 +3276,16 @@ impl Cx {
         }
         // One call site (its own frame) per method it could be.
         let mut user = Vec::new();
+        let mut mismatch = None;
         for f in self.methods.get(m).cloned().unwrap_or_default() {
             let info = self.fn_info[f as usize].clone();
             let params: Vec<&str> = info.params.iter().skip(1).map(|p| p.0.as_str()).collect();
-            let Ok(bound) = bind(m, &params, args, self.line) else {
-                continue;
+            let bound = match bind(m, &params, args, self.line) {
+                Ok(b) => b,
+                Err(e) => {
+                    mismatch.get_or_insert(e);
+                    continue;
+                }
             };
             let this = self.this_of(f);
             let all: Vec<Option<&Expr>> = std::iter::once(Some(recv)).chain(bound).collect();
@@ -3215,12 +3306,21 @@ impl Cx {
                 defaults,
             });
         }
+        let native = natives::NativeMethods::new(m);
+        // Only user methods by this name, and the arguments fit none of them:
+        // say why (`p.scale(2, k = 3)` has "k" twice), not that there's no method.
+        if let Some(e) = mismatch
+            && user.is_empty()
+            && native.is_empty()
+        {
+            return Err(e);
+        }
         Ok(E::Method {
             recv: Box::new(r),
             args: argv,
             site: Box::new(MethodSite {
                 name: Arc::from(m),
-                native: natives::NativeMethods::new(m),
+                native,
                 names,
                 user,
                 hint,
@@ -4372,6 +4472,7 @@ impl Cx {
             shape: None,
             options,
         });
+        self.layers.push(Layer::Plot(self.plots.len() - 1));
         Ok(S::Plot {
             i: (self.plots.len() - 1) as u16,
             val,
@@ -4523,6 +4624,7 @@ impl Cx {
             shape: Some((kind, location, text, size)),
             options,
         });
+        self.layers.push(Layer::Plot(self.plots.len() - 1));
         Ok(S::Plot {
             i: (self.plots.len() - 1) as u16,
             val,
@@ -4596,6 +4698,7 @@ impl Cx {
                 shape: Some((kind, loc, String::new(), 13.0)),
                 options,
             });
+            self.layers.push(Layer::Plot(self.plots.len() - 1));
         }
         Ok(S::Arrow {
             i: (self.plots.len() - 2) as u16,
@@ -4661,6 +4764,7 @@ impl Cx {
             shape: None,
             options,
         });
+        self.layers.push(Layer::Plot(self.plots.len() - 1));
         Ok(S::ColorPlot {
             i: (self.plots.len() - 1) as u16,
             color,
@@ -4748,6 +4852,7 @@ impl Cx {
                 shape: None,
                 options,
             });
+            self.layers.push(Layer::Plot(self.plots.len() - 1));
         }
         Ok(S::Candle {
             i: (self.plots.len() - 4) as u16,
@@ -4824,6 +4929,7 @@ impl Cx {
             visible,
             editable,
         });
+        self.layers.push(Layer::HLine(self.hlines.len() - 1));
         Ok(())
     }
 
@@ -4926,6 +5032,7 @@ impl Cx {
                     shape: None,
                     options,
                 });
+                self.layers.push(Layer::Plot(self.plots.len() - 1));
                 ends[k] = self.plots.len() - 1;
                 before.push(S::Plot {
                     i: ends[k] as u16,
@@ -4988,6 +5095,7 @@ impl Cx {
             show_last,
             editable,
         });
+        self.layers.push(Layer::Fill(self.fills.len() - 1));
         let i = (self.fills.len() - 1) as u16;
         before.extend(color.map(|color| S::FillColor { i, color }));
         Ok(match before.len() {

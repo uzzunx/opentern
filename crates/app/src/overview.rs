@@ -126,7 +126,7 @@ pub fn fill(t: &Theme, change: f64, period: Period) -> Color32 {
         return neutral;
     }
     let k = (change.abs() / scale(period)).min(1.0).powf(0.8) as f32;
-    let end = if change > 0.0 { t.pos } else { t.neg };
+    let end = if change > 0.0 { t.up() } else { t.down() };
     if t.dark {
         let end = lerp_color(end, Color32::BLACK, 0.12);
         return lerp_color(neutral, end, 0.25 + 0.75 * k);
@@ -281,7 +281,7 @@ pub fn weighted(members: &[(&Member, f64)], p: Period, sizing: Sizing) -> f64 {
 
 /// The overview's top-bar button.
 pub fn button(ui: &mut Ui, t: &Theme, active: bool, keys: &crate::keys::Keymap) -> egui::Response {
-    w::bar_button(
+    w::bar_toggle(
         ui,
         t,
         Some(ph::PRESENTATION_CHART),
@@ -291,13 +291,15 @@ pub fn button(ui: &mut Ui, t: &Theme, active: bool, keys: &crate::keys::Keymap) 
     )
 }
 
-/// A button with the overview's little treemap.
+/// A button with the overview's little treemap. While `active` (the
+/// heatmap is showing) it keeps its hover wash, like `w::bar_toggle`.
 pub fn map_button(ui: &mut Ui, t: &Theme, active: bool, size: f32, tip: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let hover = motion::toggle(ui.ctx(), resp.id, resp.hovered(), motion::MICRO);
+    let wash = hover.max(motion::toggle(ui.ctx(), resp.id.with("held"), active, motion::MICRO));
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(7), with_alpha(t.hover_wash(), hover));
+        p.rect_filled(rect, CornerRadius::same(7), with_alpha(t.hover_wash(), wash));
         let c = if active {
             t.accent
         } else {
@@ -891,7 +893,7 @@ impl App {
                 );
                 let used = p.layout_no_wrap(text, font.clone(), color).size().x;
                 if r.width() - used > 70.0 && ch.is_finite() {
-                    let c = if ch >= 0.0 { t.pos } else { t.neg };
+                    let c = if ch >= 0.0 { t.up() } else { t.down() };
                     p.text(
                         bar.right_center() - vec2(3.0, 0.0),
                         Align2::RIGHT_CENTER,
@@ -1018,7 +1020,7 @@ impl App {
             (
                 trf!("Change {}", tr(period.label())),
                 crate::format::signed_pct(change),
-                if change >= 0.0 { t.pos } else { t.neg },
+                if change >= 0.0 { t.up() } else { t.down() },
             ),
         ];
         if let Some(e) = m.ext.filter(|e| e.fresh(jiff::Timestamp::now().as_millisecond())) {
@@ -1026,7 +1028,7 @@ impl App {
             rows.push((
                 tr(e.session.label()).into(),
                 format!("{}  {}", price(e.price), crate::format::signed_pct(ch)),
-                if ch >= 0.0 { t.pos } else { t.neg },
+                if ch >= 0.0 { t.up() } else { t.down() },
             ));
         }
         // Its weight, for a member of an index.
@@ -1112,7 +1114,10 @@ impl App {
                 })
                 .collect();
             let up = m.closes.last() >= m.closes.first();
-            p.add(egui::Shape::line(pts, Stroke::new(1.4, if up { t.pos } else { t.neg })));
+            p.add(egui::Shape::line(
+                pts,
+                Stroke::new(1.4, if up { t.up() } else { t.down() }),
+            ));
             y += line_h;
         }
         for (k, v, c) in rows {

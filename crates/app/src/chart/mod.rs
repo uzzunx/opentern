@@ -23,11 +23,12 @@ use opentern_series::study::{Inputs, Instance, Meta, Placement, sessions};
 use serde::{Deserialize, Serialize};
 pub use style::{ChartStyle, StudyLook};
 
-/// Bars of empty space kept right of the last bar by default.
-pub const RIGHT_MARGIN: f64 = 6.0;
 /// How long prices may go without moving, while the market is open, before
 /// the chart (`Chart::stale_for`) and the watchlist say so.
 pub const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// How far past the newest bar the chart scrolls: about two years of empty
+/// canvas, to draw on (its dates on the time axis).
+pub const FUTURE_DAYS: i64 = 730;
 
 /// 00:00 UTC of a date, where daily bars are stamped.
 pub fn utc_midnight(d: jiff::civil::Date) -> i64 {
@@ -196,6 +197,9 @@ impl StudyView {
 
     /// "RSI 14 close 14": the legend title.
     pub fn title(&self, with_inputs: bool) -> String {
+        if self.meta().id == "volume" && self.inst.inputs.bool("turnover") {
+            return crate::i18n::tr("Turnover").to_string();
+        }
         let s = self.inst.inputs.summary(self.meta());
         if with_inputs && !s.is_empty() {
             format!("{} {s}", self.meta().short)
@@ -240,12 +244,16 @@ pub struct View {
     pub right: f64,
 }
 
+impl View {
+    /// Keep two bars visible even at the largest right margin.
+    pub fn max_right_margin(&self, width: f32) -> u32 {
+        (width / self.bar_w - 2.0).floor() as u32
+    }
+}
+
 impl Default for View {
     fn default() -> Self {
-        View {
-            bar_w: 8.0,
-            right: RIGHT_MARGIN,
-        }
+        View { bar_w: 8.0, right: 0.0 }
     }
 }
 
@@ -274,6 +282,8 @@ pub struct Chart {
     pub style_given: Option<style::ChartStyle>,
     pub log: bool,
     pub percent: bool,
+    /// The price scale is upside down (high at the bottom).
+    pub invert: bool,
     /// The price pane's indicator rows are folded away in the legend.
     pub legend_collapsed: bool,
     next_uid: u64,
@@ -305,6 +315,12 @@ pub struct Chart {
     pub crashed: std::collections::HashMap<u64, String>,
     /// Ticks arrived whose studies haven't been stepped yet (`settle`).
     studies_due: bool,
+    /// Ticks arrived on a chart type built from all the bars (Renko, Kagi,
+    /// Line break, Point & figure): `settle` builds them once per batch.
+    rebuild_due: bool,
+    /// The bars and sessions every background run of one `recompute_all`
+    /// shares (one copy, not one per study).
+    shared: Option<Shared>,
     /// The symbol's timezone (sessions) and the display timezone.
     pub sym_tz: TimeZone,
     pub tz: TimeZone,
@@ -330,6 +346,10 @@ pub struct Chart {
     pub funding: Option<(String, f64, i64)>,
     pub funding_asked: Option<(String, std::time::Instant)>,
     raw: Vec<Bar>,
+    /// On a Heikin Ashi chart, the bars as they traded (one per shown bar),
+    /// lent to each study run (`Instance::set_real`): a strategy with
+    /// `fill_orders_on_standard_ohlc` fills on them. None on other charts.
+    real: Option<std::sync::Arc<Vec<Bar>>>,
     /// The box size (Renko, Kagi, Point & figure) the bars were built with.
     pub brick: f64,
     /// The chart type's transform key the bars were built with.
@@ -393,6 +413,10 @@ pub struct TradeMarkStyle {
     pub trades: bool,
     pub signal_labels: bool,
     pub quantity: bool,
+    /// The dashed entry → exit line of each closed trade.
+    pub links: bool,
+    /// The dashed line at the open position's average price.
+    pub average: bool,
 }
 
 impl Default for TradeMarkStyle {
@@ -401,6 +425,8 @@ impl Default for TradeMarkStyle {
             trades: true,
             signal_labels: true,
             quantity: true,
+            links: true,
+            average: true,
         }
     }
 }
@@ -425,6 +451,19 @@ impl MarkFill {
     }
 }
 
+/// Where an indicator can move from its pane (Move to, in its menu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveTo {
+    /// Into the pane above (the price chart from the first pane).
+    Above,
+    /// Into the pane below.
+    Below,
+    /// A new pane right above its own.
+    NewAbove,
+    /// A new pane right below its own.
+    NewBelow,
+}
+
 /// What's saved of a chart: in the layout, and (studies only) in
 /// indicator templates.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -440,6 +479,10 @@ pub struct SavedStudy {
     /// layouts from before links).
     #[serde(default)]
     pub uid: u64,
+    /// A pane indicator moved onto the price chart (Move to → Main chart).
+    /// An overlay moved into a pane needs no flag: its `pane` says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub main: bool,
 }
 
 fn yes() -> bool {
@@ -467,6 +510,8 @@ pub struct ChartState {
     pub compares: Vec<SavedCompare>,
     #[serde(default)]
     pub percent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invert: bool,
     /// Where it was scrolled and zoomed, so it comes back as it was left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<SavedView>,
@@ -503,6 +548,9 @@ pub struct StudyDefault {
     pub look: StudyLook,
 }
 
+/// Bars and their sessions, shared with background runs.
+type Shared = (std::sync::Arc<Vec<Bar>>, std::sync::Arc<Vec<bool>>);
+
 impl Chart {
     pub fn new(id: u64, symbol: Symbol, tf: Timeframe) -> Chart {
         let sym_tz = TimeZone::get(&symbol.timezone).unwrap_or(TimeZone::UTC);
@@ -521,6 +569,7 @@ impl Chart {
             adj: false,
             ext: false,
             raw: Vec::new(),
+            real: None,
             brick: 0.0,
             built_for: String::new(),
             compares: Vec::new(),
@@ -546,6 +595,7 @@ impl Chart {
             style_given: None,
             log: false,
             percent: false,
+            invert: false,
             legend_collapsed: false,
             next_uid: 1,
             asked_more: false,
@@ -562,6 +612,8 @@ impl Chart {
             background: jobs::by_default(),
             crashed: Default::default(),
             studies_due: false,
+            rebuild_due: false,
+            shared: None,
         };
         c.apply_timezone();
         c
@@ -574,6 +626,7 @@ impl Chart {
         c.adj = s.adj;
         c.ext = s.ext;
         c.percent = s.percent;
+        c.invert = s.invert;
         c.legend_collapsed = s.legend_collapsed;
         c.compares = s
             .compares
@@ -666,6 +719,7 @@ impl Chart {
             adj: self.adj,
             ext: self.ext,
             percent: self.percent,
+            invert: self.invert,
             legend_collapsed: self.legend_collapsed,
             compares: self
                 .compares
@@ -694,7 +748,7 @@ impl Chart {
 
     /// The view to save: none until the bars are in (then a pending one
     /// still stands), following when it shows the newest bar.
-    fn saved_view(&self) -> Option<SavedView> {
+    pub(crate) fn saved_view(&self) -> Option<SavedView> {
         if self.bars.is_empty() {
             return self.pending_view;
         }
@@ -837,6 +891,7 @@ impl Chart {
                 visible: s.visible,
                 pane: s.pane,
                 uid: s.uid,
+                main: s.pane == 0 && s.meta().placement == Placement::Pane,
             })
             // Scripts not started yet (a layout saved straight after
             // loading) are kept too.
@@ -883,7 +938,7 @@ impl Chart {
         }
         self.view = View {
             bar_w: self.view.bar_w,
-            right: RIGHT_MARGIN,
+            right: self.latest_right(),
         };
         for p in &mut self.panes {
             p.scale.auto = true;
@@ -898,8 +953,9 @@ impl Chart {
         self.next_uid - 1
     }
 
-    /// Adds a study with given inputs and look. Pane studies get a new pane
-    /// below the others unless `pane` names an existing one.
+    /// Adds a study with given inputs and look. It goes in `pane` when that
+    /// names an existing one (an indicator moved there), else where its
+    /// placement puts it: pane studies in a new pane below the others.
     pub fn add_study(&mut self, meta: &'static Meta, inputs: &Inputs, look: StudyLook, pane: Option<u64>) -> u64 {
         self.add_study_as(meta, inputs, look, pane, 0)
     }
@@ -914,20 +970,10 @@ impl Chart {
         pane: Option<u64>,
         want: u64,
     ) -> u64 {
-        let pane = match meta.placement {
-            Placement::Overlay | Placement::Bottom => 0,
-            Placement::Pane => match pane.filter(|p| *p != 0 && self.panes.iter().any(|x| x.id == *p)) {
-                Some(p) => p,
-                None => {
-                    let id = self.new_uid();
-                    self.panes.push(Pane {
-                        id,
-                        weight: 1.0,
-                        scale: PaneScale::default(),
-                    });
-                    id
-                }
-            },
+        let pane = match pane.filter(|p| *p != 0 && self.panes.iter().any(|x| x.id == *p)) {
+            Some(p) => p,
+            None if meta.placement == Placement::Pane => self.push_pane(),
+            None => 0,
         };
         let uid = self.claim_uid(want);
         let inst = Instance::new(meta, inputs);
@@ -960,29 +1006,19 @@ impl Chart {
         want: u64,
     ) -> u64 {
         let meta = inst.meta;
-        let pane = match meta.placement {
-            Placement::Overlay | Placement::Bottom => 0,
-            Placement::Pane => match pane.filter(|p| *p != 0) {
-                Some(p) if self.panes.iter().any(|x| x.id == p) => p,
-                Some(p) => {
-                    self.panes.push(Pane {
-                        id: p,
-                        weight: 1.0,
-                        scale: PaneScale::default(),
-                    });
-                    self.next_uid = self.next_uid.max(p + 1);
-                    p
-                }
-                None => {
-                    let id = self.new_uid();
-                    self.panes.push(Pane {
-                        id,
-                        weight: 1.0,
-                        scale: PaneScale::default(),
-                    });
-                    id
-                }
-            },
+        let pane = match pane.filter(|p| *p != 0) {
+            Some(p) if self.panes.iter().any(|x| x.id == p) => p,
+            Some(p) => {
+                self.panes.push(Pane {
+                    id: p,
+                    weight: 1.0,
+                    scale: PaneScale::default(),
+                });
+                self.next_uid = self.next_uid.max(p + 1);
+                p
+            }
+            None if meta.placement == Placement::Pane => self.push_pane(),
+            None => 0,
         };
         let uid = self.claim_uid(want);
         self.studies.push(StudyView {
@@ -1064,15 +1100,23 @@ impl Chart {
             self.crashed.remove(&uid);
             // A newer run replaces (and so cancels) one under way.
             self.jobs.retain(|j| j.uid != uid);
-            if self.background && !self.bars.is_empty() && self.studies[i].inst.runs_elsewhere() {
+            if self.background && !self.bars.is_empty() && jobs::goes_elsewhere(&self.studies[i].inst, self.bars.len())
+            {
                 let inst = &self.studies[i].inst;
                 let work = jobs::Work {
                     meta: inst.meta,
                     inputs: inst.inputs.clone(),
-                    factory: inst.factory().expect("a script has its factory"),
+                    factory: inst.factory(),
                     links: self.links_for(i),
-                    bars: std::sync::Arc::new(self.bars.clone()),
-                    sessions: std::sync::Arc::new(self.sessions.clone()),
+                    real: self.real.clone(),
+                    bars: self
+                        .shared
+                        .as_ref()
+                        .map_or_else(|| std::sync::Arc::new(self.bars.clone()), |s| s.0.clone()),
+                    sessions: self
+                        .shared
+                        .as_ref()
+                        .map_or_else(|| std::sync::Arc::new(self.sessions.clone()), |s| s.1.clone()),
                     tf: self.tf,
                     last_forming,
                 };
@@ -1094,11 +1138,13 @@ impl Chart {
         let (bars, sess, tf) = (&self.bars, &self.sessions, self.tf);
         let s = &mut self.studies[i];
         s.inst.set_links(links);
+        s.inst.set_real(self.real.clone());
         if full {
             s.inst.recompute_with_last(bars, sess, tf, last_forming);
         } else {
             s.inst.update_with_last(bars, sess, tf, last_forming);
         }
+        s.inst.set_real(None);
     }
 
     /// The studies `uid` reads (its linked inputs' studies).
@@ -1167,6 +1213,19 @@ impl Chart {
     /// The legend's name for a study, a linked source named by the study
     /// and plot it reads ("RSI 14 EMA: EMA").
     pub fn study_title(&self, s: &StudyView, with_inputs: bool) -> String {
+        if s.meta().id == "volume" && s.inst.inputs.bool("turnover") {
+            // The exchange's own figures, or an estimate where it gives none.
+            let exact = self.bars.last().is_some_and(|b| b.quote_volume.is_some());
+            let name = if exact {
+                crate::i18n::tr("Turnover")
+            } else {
+                crate::i18n::tr("Turnover (est.)")
+            };
+            return match self.symbol.currency.as_str() {
+                "" => name.to_string(),
+                cur => format!("{name} · {cur}"),
+            };
+        }
         if !with_inputs {
             return s.title(false);
         }
@@ -1240,10 +1299,12 @@ impl Chart {
         let Some(meta) = opentern_series::builtins::by_id(&s.id) else {
             return;
         };
-        let pane = if meta.placement == Placement::Pane {
+        // Its pane, whatever its placement: an overlay moved into a pane
+        // stays there.
+        let pane = if s.pane != 0 {
             if !self.panes.iter().any(|p| p.id == s.pane) {
                 self.panes.push(Pane {
-                    id: s.pane.max(1),
+                    id: s.pane,
                     weight: 1.0,
                     scale: PaneScale::default(),
                 });
@@ -1257,6 +1318,93 @@ impl Chart {
         if let Some(v) = self.studies.iter_mut().find(|v| v.uid == uid) {
             v.visible = s.visible;
         }
+        if s.main {
+            self.set_pane(uid, 0);
+        }
+    }
+
+    /// A new pane at the bottom; its id.
+    fn push_pane(&mut self) -> u64 {
+        let id = self.new_uid();
+        self.panes.push(Pane {
+            id,
+            weight: 1.0,
+            scale: PaneScale::default(),
+        });
+        id
+    }
+
+    /// Puts study `uid` in pane `pane` (0 is the price chart). The pane it
+    /// leaves goes once nothing's left in it.
+    pub fn set_pane(&mut self, uid: u64, pane: u64) {
+        let Some(s) = self.studies.iter_mut().find(|s| s.uid == uid) else {
+            return;
+        };
+        let old = std::mem::replace(&mut s.pane, pane);
+        if old == pane {
+            return;
+        }
+        if old != 0 && !self.studies.iter().any(|s| s.pane == old) && !self.compares.iter().any(|c| c.pane == old) {
+            self.panes.retain(|p| p.id != old);
+        }
+        self.touch();
+    }
+
+    /// Where study `uid` can move (Move to, in its menu), top to bottom.
+    pub fn moves(&self, uid: u64) -> Vec<MoveTo> {
+        let Some(s) = self.studies.iter().find(|s| s.uid == uid) else {
+            return Vec::new();
+        };
+        let Some(k) = self.panes.iter().position(|p| p.id == s.pane) else {
+            return Vec::new();
+        };
+        // Alone in its pane, a new pane would only be that pane again.
+        let alone = k > 0 && self.studies.iter().filter(|o| o.pane == s.pane).count() == 1;
+        let mut v = Vec::new();
+        if k > 0 {
+            v.push(MoveTo::Above);
+        }
+        if k + 1 < self.panes.len() {
+            v.push(MoveTo::Below);
+        }
+        if !alone {
+            if k > 0 {
+                v.push(MoveTo::NewAbove);
+            }
+            v.push(MoveTo::NewBelow);
+        }
+        v
+    }
+
+    /// Moves study `uid` to another pane, or a new one beside its own.
+    pub fn move_study(&mut self, uid: u64, to: MoveTo) {
+        if !self.moves(uid).contains(&to) {
+            return;
+        }
+        let Some(pane) = self.studies.iter().find(|s| s.uid == uid).map(|s| s.pane) else {
+            return;
+        };
+        let Some(k) = self.panes.iter().position(|p| p.id == pane) else {
+            return;
+        };
+        let target = match to {
+            MoveTo::Above => self.panes[k - 1].id,
+            MoveTo::Below => self.panes[k + 1].id,
+            MoveTo::NewAbove | MoveTo::NewBelow => {
+                let id = self.new_uid();
+                let at = if to == MoveTo::NewAbove { k } else { k + 1 };
+                self.panes.insert(
+                    at,
+                    Pane {
+                        id,
+                        weight: 1.0,
+                        scale: PaneScale::default(),
+                    },
+                );
+                id
+            }
+        };
+        self.set_pane(uid, target);
     }
 
     /// Replaces all studies with a template's.
@@ -1379,9 +1527,17 @@ impl Chart {
     }
 
     fn recompute_all(&mut self) {
+        let n = self.bars.len();
+        if self.background && self.studies.iter().any(|s| jobs::goes_elsewhere(&s.inst, n)) {
+            self.shared = Some((
+                std::sync::Arc::new(self.bars.clone()),
+                std::sync::Arc::new(self.sessions.clone()),
+            ));
+        }
         for i in self.study_order() {
             self.run_study(i, true);
         }
+        self.shared = None;
     }
 
     /// Whether study `uid`'s whole-history run is under way.
@@ -1402,7 +1558,7 @@ impl Chart {
         }
         let n = self.bars.len();
         for s in &mut self.studies {
-            if s.inst.runs_elsewhere() {
+            if jobs::goes_elsewhere(&s.inst, n) {
                 let strategy = s.inst.state().and_then(crate::strategy::broker_of).is_some();
                 s.inst.realign(older.filter(|_| !strategy), n);
             }
@@ -1469,6 +1625,47 @@ impl Chart {
         self.bars.len() as f64 - 1.0
     }
 
+    /// The plot edge is half a bar beyond the last occupied slot.
+    pub fn latest_right(&self) -> f64 {
+        self.last_index() + 0.5 + f64::from(self.style.right_margin)
+    }
+
+    /// Empty bar slots the chart scrolls to after the newest bar: about
+    /// [`FUTURE_DAYS`] of them.
+    pub fn future_slots(&self) -> f64 {
+        match self.tf.millis() {
+            Some(ms) => (FUTURE_DAYS * 86_400_000 / ms.max(1)) as f64,
+            None => (FUTURE_DAYS * 12 / 365 / i64::from(self.tf.count.max(1))).max(1) as f64,
+        }
+    }
+
+    /// The furthest the plot's right edge goes: two years on, or almost a
+    /// screen of empty space on a chart `width` points wide, if that's more.
+    pub fn max_right(&self, width: f32) -> f64 {
+        let screen = f64::from(self.view.max_right_margin(width));
+        self.last_index() + 0.5 + screen.max(self.future_slots())
+    }
+
+    /// Bar slot `i`'s open time, past the newest bar too: on by the
+    /// interval (months by the calendar), as drawings there are placed.
+    pub fn slot_time(&self, i: usize) -> Option<i64> {
+        let n = self.bars.len();
+        if i < n {
+            return Some(self.bars[i].time);
+        }
+        let last = self.bars.last()?.time;
+        let ahead = i64::try_from(i - (n - 1)).ok()?;
+        match self.tf.millis() {
+            Some(ms) => last.checked_add(ahead.checked_mul(ms)?),
+            None => {
+                let months = ahead.checked_mul(i64::from(self.tf.count.max(1)))?;
+                let at = jiff::Timestamp::from_millisecond(last).ok()?.to_zoned(TimeZone::UTC);
+                let at = at.checked_add(jiff::Span::new().try_months(months).ok()?).ok()?;
+                Some(at.timestamp().as_millisecond())
+            }
+        }
+    }
+
     /// Whether the view shows the latest bar (and should keep following it).
     pub fn following(&self) -> bool {
         self.view.right >= self.last_index()
@@ -1480,27 +1677,15 @@ impl Chart {
         self.moved.map(|m| m.elapsed())
     }
 
-    pub fn last_price(&self) -> Option<f64> {
-        (!self.replaying()).then(|| self.raw.last().map(|b| b.close)).flatten()
+    /// The last `n` closes as they traded (before Heikin Ashi, Renko and
+    /// the like reshape the bars).
+    pub fn raw_closes(&self, n: usize) -> Vec<f64> {
+        let k = self.raw.len().saturating_sub(n);
+        self.raw[k..].iter().map(|b| b.close).collect()
     }
 
-    /// A quote that arrived after the chart's last update: moved into the
-    /// forming bar, so the chart and the watchlist show the same price.
-    /// Ignored once that bar's period is over (the quote may belong to the
-    /// next one).
-    pub fn take_quote(&mut self, price: f64, now_ms: i64) {
-        let Some(&last) = self.raw.last() else { return };
-        let span = self.tf.millis().unwrap_or(31 * 86_400_000);
-        if self.replaying() || !price.is_finite() || price <= 0.0 || last.close == price || now_ms >= last.time + span {
-            return;
-        }
-        let bar = Bar {
-            close: price,
-            high: last.high.max(price),
-            low: last.low.min(price),
-            ..last
-        };
-        self.apply(Event::Tick { chart: self.id, bar });
+    pub fn last_price(&self) -> Option<f64> {
+        (!self.replaying()).then(|| self.raw.last().map(|b| b.close)).flatten()
     }
 
     /// How long a live chart's prices have gone without moving while its
@@ -1570,6 +1755,7 @@ impl Chart {
     }
 
     /// Applies a data event meant for this chart.
+    #[cfg(test)]
     pub fn apply(&mut self, e: Event) {
         self.apply_deferred(e);
         self.settle();
@@ -1626,6 +1812,7 @@ impl Chart {
         };
         let following = self.following();
         self.raw = bars;
+        self.rebuild_due = false;
         let shown = self.display();
         let old = std::mem::replace(&mut self.bars, shown);
         self.complete = complete;
@@ -1646,10 +1833,10 @@ impl Chart {
             self.view.bar_w = v.bar_w.clamp(0.4, 80.0);
             self.view.right = match (v.right_time, self.tf.millis()) {
                 (Some(t), Some(step)) => crate::multi::index_at(&self.bars, step, t),
-                _ => self.last_index() + RIGHT_MARGIN,
+                _ => self.latest_right(),
             };
         } else if was_empty || following {
-            self.view.right = self.last_index() + RIGHT_MARGIN;
+            self.view.right = self.latest_right();
         } else {
             self.view.right += shift;
         }
@@ -1662,6 +1849,9 @@ impl Chart {
 
     /// Steps the studies over the ticks that came since they last were.
     pub fn settle(&mut self) {
+        if std::mem::take(&mut self.rebuild_due) {
+            self.rebuild_with(true);
+        }
         if std::mem::take(&mut self.studies_due) {
             for i in self.study_order() {
                 self.run_study(i, false);
@@ -1709,6 +1899,15 @@ impl Chart {
         let bar = match self.style.transform(&[]) {
             style::Transform::None => bar,
             style::Transform::HeikinAshi => {
+                // The traded bars follow too (only this chart holds them
+                // between runs, so this copies nothing).
+                if let Some(real) = &mut self.real {
+                    let real = std::sync::Arc::make_mut(real);
+                    match real.last_mut() {
+                        Some(last) if last.time == bar.time => *last = bar,
+                        _ => real.push(bar),
+                    }
+                }
                 let n = self.bars.len();
                 let prev = match self.bars.last() {
                     Some(l) if l.time == bar.time => n.checked_sub(2).map(|i| self.bars[i]),
@@ -1716,12 +1915,11 @@ impl Chart {
                 };
                 transform::ha_bar(prev.as_ref(), &bar)
             }
-            // Bricks, lines and columns: built again from all the bars.
+            // Bricks, lines and columns: built again from all the bars,
+            // once for the whole batch (`settle`): a backlog of ticks used
+            // to rebuild them once per tick.
             _ => {
-                self.rebuild_with(true);
-                if following {
-                    self.view.right = self.last_index() + RIGHT_MARGIN;
-                }
+                self.rebuild_due = true;
                 return;
             }
         };
@@ -1760,6 +1958,7 @@ impl Chart {
             style::Transform::Renko(b) | style::Transform::Kagi(b) | style::Transform::PointFigure(b, _) => b,
             _ => 0.0,
         };
+        self.real = matches!(tr, style::Transform::HeikinAshi).then(|| std::sync::Arc::new(base.clone()));
         match tr {
             style::Transform::None => base,
             style::Transform::HeikinAshi => transform::heikin_ashi(&base),
@@ -1779,6 +1978,7 @@ impl Chart {
     /// [`Chart::rebuild`]; for a `tick` that left every closed bar as it
     /// was (a brick still forming), the studies only step over the new end.
     fn rebuild_with(&mut self, tick: bool) {
+        self.rebuild_due = false;
         let following = self.following();
         let shown = self.display();
         let old = std::mem::replace(&mut self.bars, shown);
@@ -1791,7 +1991,7 @@ impl Chart {
         }
         self.data_version += 1;
         if following {
-            self.view.right = self.last_index() + RIGHT_MARGIN;
+            self.view.right = self.latest_right();
         }
     }
 
@@ -1880,8 +2080,8 @@ impl Chart {
             d => last.time - d * 86_400_000,
         };
         let count = self.bars.iter().filter(|b| b.time >= from).count().max(10) as f32;
-        self.view.bar_w = (width / (count + RIGHT_MARGIN as f32)).clamp(0.4, 80.0);
-        self.view.right = self.last_index() + RIGHT_MARGIN;
+        self.view.bar_w = (width / (count + self.style.right_margin as f32)).clamp(0.4, 80.0);
+        self.view.right = self.latest_right();
         for p in &mut self.panes {
             p.scale.auto = true;
         }
@@ -1969,7 +2169,7 @@ impl Chart {
 
     /// Scrolls to the latest bar and puts every scale back on auto.
     pub fn reset_view(&mut self) {
-        self.view.right = self.last_index() + RIGHT_MARGIN;
+        self.view.right = self.latest_right();
         self.view.bar_w = 8.0;
         for p in &mut self.panes {
             p.scale.auto = true;
@@ -1993,6 +2193,7 @@ mod tests {
                     high: c + 1.0,
                     low: c - 1.0,
                     close: c,
+                    quote_volume: None,
                     volume: 10.0,
                 }
             })
@@ -2002,6 +2203,58 @@ mod tests {
     fn chart() -> Chart {
         let sym = opentern_core::starter_watchlist().remove(0);
         Chart::new(1, sym, Timeframe::parse("1h").unwrap())
+    }
+
+    /// Move to: an RSI onto the price chart, volume and a moving average
+    /// into panes of their own; empty panes go, and a restart keeps each
+    /// where it was put.
+    #[test]
+    fn indicators_move_between_panes_and_stay_there() {
+        let mut c = chart();
+        let add = |c: &mut Chart, id: &str| {
+            let m = opentern_series::builtins::by_id(id).unwrap();
+            c.add_study(m, &m.default_inputs(), StudyLook::defaults(m), None)
+        };
+        let (rsi, vol, sma) = (add(&mut c, "rsi"), add(&mut c, "volume"), add(&mut c, "sma"));
+        let pane = |c: &Chart, uid: u64| c.studies.iter().find(|s| s.uid == uid).unwrap().pane;
+        let rsi_pane = pane(&c, rsi);
+        assert_ne!(rsi_pane, 0);
+        // Alone in its pane: only up (to the price chart).
+        assert_eq!(c.moves(rsi), vec![MoveTo::Above]);
+        assert_eq!(c.moves(vol), vec![MoveTo::Below, MoveTo::NewBelow]);
+        c.move_study(rsi, MoveTo::Above);
+        assert_eq!(pane(&c, rsi), 0);
+        assert_eq!(c.panes.len(), 1, "the RSI's pane went");
+        // Volume to a new pane, then the average joins it.
+        c.move_study(vol, MoveTo::NewBelow);
+        let vol_pane = pane(&c, vol);
+        assert_ne!(vol_pane, 0);
+        assert_eq!(c.panes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![0, vol_pane]);
+        c.move_study(sma, MoveTo::Below);
+        assert_eq!(pane(&c, sma), vol_pane);
+        // Two in a pane: either can take a new one above or below.
+        assert_eq!(c.moves(sma), vec![MoveTo::Above, MoveTo::NewAbove, MoveTo::NewBelow]);
+        c.move_study(sma, MoveTo::NewAbove);
+        let sma_pane = pane(&c, sma);
+        assert_eq!(
+            c.panes.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![0, sma_pane, vol_pane]
+        );
+        let json = serde_json::to_string(&c.state()).unwrap();
+        let r = Chart::from_state(2, serde_json::from_str(&json).unwrap());
+        assert_eq!(pane(&r, rsi), 0, "the RSI stays on the price chart");
+        assert_eq!(pane(&r, vol), vol_pane);
+        assert_eq!(pane(&r, sma), sma_pane);
+        assert_eq!(
+            r.panes.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![0, sma_pane, vol_pane]
+        );
+        // Back where they started.
+        let mut r = r;
+        r.move_study(sma, MoveTo::Above);
+        r.move_study(vol, MoveTo::Above);
+        assert_eq!((pane(&r, sma), pane(&r, vol)), (0, 0));
+        assert_eq!(r.panes.len(), 1);
     }
 
     /// A range button's fit holds from the first (cached) bars while the
@@ -2660,6 +2913,7 @@ mod tests {
             high: 1.0,
             low: 1.0,
             close: 1.0,
+            quote_volume: None,
             volume: 1.0,
         };
         let open = |id: &str, tf: &str, bars: Vec<Bar>| {

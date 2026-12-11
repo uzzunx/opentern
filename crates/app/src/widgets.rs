@@ -42,6 +42,51 @@ pub fn tool_button_look(ui: &Ui, t: &Theme, resp: Response, glyph: &str, tip: &s
 /// A text (optionally icon + text) button for the top bar. `active` shows
 /// it as selected, like the current interval.
 pub fn bar_button(ui: &mut Ui, t: &Theme, icon: Option<&str>, text: &str, tip: &str, active: bool) -> Response {
+    bar_button_in(ui, t, icon, text, tip, active, false)
+}
+
+/// The width of a `bar_square`, and the gap between them (`SQUARE_GAP`):
+/// the top bar's right end and the window buttons line up in columns over
+/// the right rail (8 points of the bar's margin + 15 = half the rail).
+pub const SQUARE: f32 = 30.0;
+pub const SQUARE_GAP: f32 = 2.0;
+
+/// A `bar_button` with only an icon, exactly `SQUARE` wide, for buttons
+/// that line up in columns (the top bar's right end, the window buttons).
+pub fn bar_square(ui: &mut Ui, t: &Theme, icon: &str, tip: &str, active: bool) -> Response {
+    bar_button_at(ui, t, Some(icon), "", tip, active, false, Some(SQUARE))
+}
+
+/// `bar_button` for a view that's open until it's clicked again (the
+/// market overview, its heatmap): while `on`, it keeps its hover wash as
+/// well as the accent, so it reads as selected and as the way out.
+pub fn bar_toggle(ui: &mut Ui, t: &Theme, icon: Option<&str>, text: &str, tip: &str, on: bool) -> Response {
+    bar_button_in(ui, t, icon, text, tip, on, true)
+}
+
+fn bar_button_in(
+    ui: &mut Ui,
+    t: &Theme,
+    icon: Option<&str>,
+    text: &str,
+    tip: &str,
+    active: bool,
+    held: bool,
+) -> Response {
+    bar_button_at(ui, t, icon, text, tip, active, held, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bar_button_at(
+    ui: &mut Ui,
+    t: &Theme,
+    icon: Option<&str>,
+    text: &str,
+    tip: &str,
+    active: bool,
+    held: bool,
+    width: Option<f32>,
+) -> Response {
     // The icon at the toolbars' size (as `tool_button` draws it), the text
     // at the bar's.
     let mut job = egui::text::LayoutJob::default();
@@ -60,12 +105,18 @@ pub fn bar_button(ui: &mut Ui, t: &Theme, icon: Option<&str>, text: &str, tip: &
     }
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let h = 30.0;
-    let w = (galley.size().x + 16.0).max(h);
+    let w = width.unwrap_or((galley.size().x + 16.0).max(h));
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let hover = motion::toggle(ui.ctx(), resp.id, resp.hovered(), motion::MICRO);
+    let wash = hover.max(motion::toggle(
+        ui.ctx(),
+        resp.id.with("held"),
+        held && active,
+        motion::MICRO,
+    ));
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(7), motion::with_alpha(t.hover_wash(), hover));
+        p.rect_filled(rect, CornerRadius::same(7), motion::with_alpha(t.hover_wash(), wash));
         let color = if active {
             t.accent
         } else {
@@ -956,6 +1007,20 @@ pub fn option_value<V: PartialEq>(
     resp
 }
 
+/// Our own flag (a notched banner, as on watchlist rows), for an icon slot
+/// that takes a glyph: `paint_icon` draws it.
+pub const FLAG_ICON: &str = "\u{E000}flag";
+
+/// An icon glyph in its outline weight, `size` like the font size;
+/// `FLAG_ICON` is drawn as our flag's outline.
+pub fn paint_icon(p: &egui::Painter, at: egui::Pos2, icon: &str, size: f32, color: Color32) {
+    if icon == FLAG_ICON {
+        crate::watchlists::paint_flag_outline(p, at, size * 0.85, color);
+    } else {
+        p.text(at, Align2::CENTER_CENTER, icon, theme::regular(size), color);
+    }
+}
+
 /// A menu row: icon, label, and an optional muted hint on the right (a
 /// shortcut, a count). `selected` shows it in the accent colour.
 pub fn menu_item(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str, hint: &str, selected: bool) -> Response {
@@ -1025,6 +1090,43 @@ pub fn menu_row_width(ui: &Ui, icon: bool, label: &str, hint: &str, trail: f32) 
 /// The least room between a menu row's label and its hint.
 const HINT_GAP: f32 = 16.0;
 
+/// A menu row that opens a nested menu beside it: lined up with the other
+/// rows, a caret at its end, and the nested menu `width` wide (left to
+/// itself, egui's stretches across the screen). The row stays washed while
+/// its menu is open.
+pub fn submenu<R>(
+    ui: &mut Ui,
+    t: &Theme,
+    icon: Option<&str>,
+    label: &str,
+    width: f32,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let wash = ui.painter().add(egui::Shape::Noop);
+    let resp = menu_row_tinted(ui, t, icon, label, "", false, true, None, 14.0);
+    if ui.is_rect_visible(resp.rect) {
+        ui.painter().text(
+            egui::pos2(resp.rect.right() - 16.0, resp.rect.center().y),
+            Align2::CENTER_CENTER,
+            ph::CARET_RIGHT,
+            theme::regular(12.0),
+            t.text3,
+        );
+    }
+    let open = egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 1.0;
+        content(ui)
+    });
+    if open.is_some() {
+        ui.painter().set(
+            wash,
+            egui::Shape::rect_filled(resp.rect, CornerRadius::same(8), t.hover_wash()),
+        );
+    }
+    open.map(|r| r.inner)
+}
+
 /// A menu row in red, for removing or deleting.
 pub fn menu_danger(ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str) -> Response {
     menu_row_tinted(ui, t, icon, label, "", false, true, Some(t.neg), 0.0)
@@ -1068,11 +1170,11 @@ fn menu_row_tinted(
         };
         let mut x = rect.left() + 10.0;
         if let Some(i) = icon {
-            p.text(
+            paint_icon(
+                p,
                 egui::pos2(x + 8.0, rect.center().y),
-                Align2::CENTER_CENTER,
                 i,
-                theme::regular(16.0),
+                16.0,
                 if selected || !enabled || tint.is_some() {
                     base
                 } else {
@@ -1221,9 +1323,17 @@ const COPIED_FOR: f64 = 1.6;
 /// A copy button in `rect`: when pressed, the two squares fade as a check
 /// draws itself in, then it turns back. `id` holds when it was pressed.
 pub fn copy_button(ui: &mut Ui, t: &Theme, text: &str, rect: Rect, id: egui::Id, icon: f32) {
-    let resp = ui
+    copy_button_tip(ui, t, text, rect, id, icon, None);
+}
+
+/// A copy button (`copy_button`) with a tooltip, if `tip` is given.
+pub fn copy_button_tip(ui: &mut Ui, t: &Theme, text: &str, rect: Rect, id: egui::Id, icon: f32, tip: Option<&str>) {
+    let mut resp = ui
         .interact(rect, id.with("copy"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let Some(tip) = tip {
+        resp = resp.on_hover_text(tip);
+    }
     let now = ui.input(|i| i.time);
     if resp.clicked() {
         ui.ctx().copy_text(text.to_string());

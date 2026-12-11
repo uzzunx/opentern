@@ -49,6 +49,7 @@ fn bars(n: usize, tf: Timeframe, seed: u64) -> Vec<Bar> {
             low: lo,
             close: c,
             volume,
+            quote_volume: None,
         });
         close = c;
         t += step;
@@ -365,6 +366,7 @@ fn timing_step_overhead() {
                     last_time: b.last().map_or(0, |b| b.time),
                     loaded: b.len() + 1,
                     links: &[],
+                    real: None,
                 };
                 st.step(&c, &mut o);
             }

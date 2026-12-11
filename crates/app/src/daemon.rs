@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 /// (default off). Values "on" / "off".
 pub const BACKGROUND: &str = "alerts_background";
 pub const AT_LOGIN: &str = "alerts_at_login";
+/// Settings: open Opentern's window at login (default off). Not moved by
+/// Export and import: login items belong to the computer.
+pub const OPEN_AT_LOGIN: &str = "open_at_login";
 /// Alerts that fired while the app was closed, for its notification.
 pub const FIRED_AWAY: &str = "alerts_fired_away";
 
@@ -101,7 +104,36 @@ pub fn spawn(dir: &Path, demo: bool) {
 
 /// `opentern --daemon`: watches the alerts until the app opens or none is
 /// active. Returns the exit code.
+#[cfg(not(target_os = "macos"))]
 pub fn run(dir: PathBuf, demo: bool) -> i32 {
+    watch(dir, demo)
+}
+
+/// macOS tells a process about its notifications (clicked, Stop, cleared)
+/// on the main thread's run loop: it keeps turning here while the alerts
+/// are watched on another thread.
+#[cfg(target_os = "macos")]
+pub fn run(dir: PathBuf, demo: bool) -> i32 {
+    use core_foundation_sys::runloop::{CFRunLoopRunInMode, kCFRunLoopDefaultMode};
+    let worker = match std::thread::Builder::new()
+        .name("alerts".into())
+        .spawn(move || watch(dir, demo))
+    {
+        Ok(w) => w,
+        Err(_) => return 1,
+    };
+    while !worker.is_finished() {
+        let start = Instant::now();
+        // Returns at once when nothing is waiting on the run loop.
+        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) };
+        if start.elapsed() < Duration::from_millis(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    worker.join().unwrap_or(1)
+}
+
+fn watch(dir: PathBuf, demo: bool) -> i32 {
     // The app is restarting to apply an import: it'll take over from here.
     if opentern_core::transfer::pending(&dir) {
         return 0;
@@ -136,6 +168,7 @@ pub fn run(dir: PathBuf, demo: bool) -> i32 {
         .scripts
         .unwrap_or_else(|| dir.join("scripts"));
     let mut alerts = Alerts::load(&store, scripts);
+    alerts.away = true;
     if !alerts.list.iter().any(|(a, _)| a.active) {
         return 0;
     }
@@ -169,9 +202,12 @@ pub fn run(dir: PathBuf, demo: bool) -> i32 {
             last_app_check = Instant::now();
             if held(&dir, APP_LOCK) {
                 crate::diag::crumb("alerts: the app opened, handing over");
+                // Opening Opentern is a way to stop a ring, too.
+                crate::sound::stop_all();
                 break;
             }
         }
+        alerts.take_reports(&mut store);
         for e in hub.poll() {
             let _ = alerts.watcher.apply(e);
         }
@@ -182,46 +218,99 @@ pub fn run(dir: PathBuf, demo: bool) -> i32 {
             .map(|(a, _)| a.clone())
             .collect();
         if active.is_empty() {
+            // The last one fired: it may still be ringing, waiting for its
+            // notification to be cleared.
+            if crate::sound::any_ringing() {
+                continue;
+            }
             crate::diag::crumb("alerts: none active, stopping");
             break;
         }
         alerts.watcher.sync(active.iter(), &|r| hub.send(r));
         let fire = alerts.evaluate(&mut store, |a, w, now| w.probe(a, now));
-        for (i, msg) in fire {
-            let price = alerts.watcher.price(&alerts.list[i].0.symbol).unwrap_or(f64::NAN);
-            alerts.fire(&mut store, i, price, msg);
+        for h in fire {
+            let symbol = h.symbol.clone().unwrap_or_else(|| alerts.list[h.i].0.symbol.clone());
+            let price = alerts.watcher.price(&symbol).unwrap_or(f64::NAN);
+            alerts.fire(&mut store, h.i, price, h.message, h.symbol.as_deref());
             fired_away += 1;
             let _ = store.set_value(FIRED_AWAY, &fired_away.to_string());
         }
     }
     alerts.flush();
+    alerts.take_reports(&mut store);
     drop(lock);
     0
 }
 
 // ------------------------------------------------------------ at login
 
+/// What a login item starts: the background alerts process, or the app.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Login {
+    Alerts,
+    App,
+}
+
+impl Login {
+    /// The item's file / label stem: "opentern-alerts", "opentern" (or
+    /// the development copy's own, so it never replaces the real app's).
+    /// Linux and macOS name their login items by it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn stem(self) -> String {
+        let app = opentern_core::app_name();
+        match self {
+            Login::Alerts => format!("{app}-alerts"),
+            Login::App => app.to_string(),
+        }
+    }
+
+    /// The name people see in their system's startup list (Linux and
+    /// Windows show it).
+    #[cfg(any(target_os = "linux", windows))]
+    fn title(self) -> String {
+        let app = if opentern_core::dev_copy() {
+            "Opentern Dev"
+        } else {
+            "Opentern"
+        };
+        match self {
+            Login::Alerts => format!("{app} alerts"),
+            Login::App => app.to_string(),
+        }
+    }
+}
+
 /// Adds or removes the background process from the system's login items.
 pub fn set_at_login(dir: &Path, separate: bool, on: bool) -> Result<(), String> {
+    set_login(Login::Alerts, dir, separate, on)
+}
+
+/// Adds or removes `what` from the system's login items; `separate` adds
+/// the workspace folder when it isn't the default one.
+pub fn set_login(what: Login, dir: &Path, separate: bool, on: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut args = vec!["--daemon".to_string()];
+    let mut args = Vec::new();
+    if what == Login::Alerts {
+        args.push("--daemon".to_string());
+    }
     if separate {
         args.push("--data-dir".into());
         args.push(dir.display().to_string());
     }
-    login::set(&exe, &args, on)
+    login::set(what, &exe, &args, on)
 }
 
 #[cfg(target_os = "linux")]
 mod login {
+    use super::Login;
     use std::path::{Path, PathBuf};
 
-    fn file() -> Option<PathBuf> {
+    fn file(what: Login) -> Option<PathBuf> {
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(config.join("autostart").join("opentern-alerts.desktop"))
+        Some(config.join("autostart").join(format!("{}.desktop", what.stem())))
     }
 
     fn quote(s: &str) -> String {
@@ -238,8 +327,8 @@ mod login {
         }
     }
 
-    pub fn set(exe: &Path, args: &[String], on: bool) -> Result<(), String> {
-        let path = file().ok_or("No home folder.")?;
+    pub fn set(what: Login, exe: &Path, args: &[String], on: bool) -> Result<(), String> {
+        let path = file(what).ok_or("No home folder.")?;
         if !on {
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -251,8 +340,13 @@ mod login {
             exec.push(' ');
             exec.push_str(&quote(a));
         }
+        let name = what.title();
+        let comment = match what {
+            Login::Alerts => "Keeps your Opentern alerts running",
+            Login::App => "Opens Opentern",
+        };
         let text = format!(
-            "[Desktop Entry]\nType=Application\nName=Opentern alerts\nComment=Keeps your Opentern alerts running\nExec={exec}\nIcon=opentern\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
+            "[Desktop Entry]\nType=Application\nName={name}\nComment={comment}\nExec={exec}\nIcon=opentern\nTerminal=false\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n"
         );
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -261,28 +355,33 @@ mod login {
     }
 
     #[cfg(test)]
-    pub fn entry_path() -> Option<PathBuf> {
-        file()
+    pub fn entry_path(what: Login) -> Option<PathBuf> {
+        file(what)
     }
 }
 
 #[cfg(target_os = "macos")]
 mod login {
+    use super::Login;
     use std::path::{Path, PathBuf};
 
-    const LABEL: &str = "io.github.ahaan-shah.opentern.alerts";
+    /// "io.github.ahaan-shah.opentern.alerts" (as before) or "….opentern".
+    fn label(what: Login) -> String {
+        format!("io.github.ahaan-shah.{}", what.stem().replacen('-', ".", 1))
+    }
 
-    fn file() -> Option<PathBuf> {
+    fn file(what: Login) -> Option<PathBuf> {
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
-        Some(home.join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+        Some(home.join("Library/LaunchAgents").join(format!("{}.plist", label(what))))
     }
 
     fn esc(s: &str) -> String {
         s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
     }
 
-    pub fn set(exe: &Path, args: &[String], on: bool) -> Result<(), String> {
-        let path = file().ok_or("No home folder.")?;
+    pub fn set(what: Login, exe: &Path, args: &[String], on: bool) -> Result<(), String> {
+        let path = file(what).ok_or("No home folder.")?;
+        let label = label(what);
         if !on {
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -294,7 +393,7 @@ mod login {
             items.push_str(&format!("<string>{}</string>", esc(a)));
         }
         let text = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{LABEL}</string><key>ProgramArguments</key><array>{items}</array><key>RunAtLoad</key><true/></dict></plist>\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array>{items}</array><key>RunAtLoad</key><true/></dict></plist>\n"
         );
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -303,26 +402,57 @@ mod login {
     }
 }
 
+/// One argument quoted for a Windows command line: backslashes before a
+/// quote are doubled, so `D:\` stays `D:\` and doesn't swallow the closing
+/// quote (Windows paths can't hold a `"` themselves, but one is escaped).
+#[cfg(any(windows, test))]
+fn win_quote(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                slashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', slashes));
+                slashes = 0;
+            }
+        }
+        if c != '\\' {
+            out.push(c);
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
 #[cfg(windows)]
 mod login {
+    use super::Login;
     use std::os::windows::process::CommandExt;
     use std::path::Path;
 
     const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    const NAME: &str = "Opentern alerts";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    pub fn set(exe: &Path, args: &[String], on: bool) -> Result<(), String> {
+    pub fn set(what: Login, exe: &Path, args: &[String], on: bool) -> Result<(), String> {
+        let name = what.title();
+        let name = name.as_str();
         let mut cmd = std::process::Command::new("reg");
         cmd.creation_flags(CREATE_NO_WINDOW);
         if on {
-            let mut value = format!("\"{}\"", exe.display());
+            let mut value = super::win_quote(&exe.display().to_string());
             for a in args {
-                value.push_str(&format!(" \"{a}\""));
+                value.push(' ');
+                value.push_str(&super::win_quote(a));
             }
-            cmd.args(["add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", &value, "/f"]);
+            cmd.args(["add", KEY, "/v", name, "/t", "REG_SZ", "/d", &value, "/f"]);
         } else {
-            cmd.args(["delete", KEY, "/v", NAME, "/f"]);
+            cmd.args(["delete", KEY, "/v", name, "/f"]);
         }
         match cmd.output() {
             Ok(o) if o.status.success() || !on => Ok(()),
@@ -334,7 +464,7 @@ mod login {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod login {
-    pub fn set(_: &std::path::Path, _: &[String], _: bool) -> Result<(), String> {
+    pub fn set(_: super::Login, _: &std::path::Path, _: &[String], _: bool) -> Result<(), String> {
         Err("Not supported on this system.".into())
     }
 }
@@ -342,6 +472,21 @@ mod login {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder ending in a backslash (a drive, or a tab-completed path)
+    /// used to end in `\"`, which Windows reads as a quote inside the
+    /// argument (issue #79).
+    #[test]
+    fn windows_login_arguments_keep_their_closing_quote() {
+        assert_eq!(win_quote(r"D:\"), r#""D:\\""#);
+        assert_eq!(win_quote(r"C:\Trading\ws\"), r#""C:\Trading\ws\\""#);
+        assert_eq!(
+            win_quote(r"C:\Program Files\Opentern\opentern.exe"),
+            r#""C:\Program Files\Opentern\opentern.exe""#
+        );
+        assert_eq!(win_quote("--data-dir"), r#""--data-dir""#);
+        assert_eq!(win_quote(r#"a\"b"#), r#""a\\\"b""#);
+    }
 
     #[test]
     fn the_app_lock_shows_as_held_and_frees_on_drop() {
@@ -407,12 +552,23 @@ mod tests {
         // SAFETY: this test is the only one reading XDG_CONFIG_HOME.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &home) };
         let exe = Path::new("/opt/Open tern/opentern");
-        login::set(exe, &["--daemon".into()], true).unwrap();
-        let path = login::entry_path().unwrap();
+        login::set(Login::Alerts, exe, &["--daemon".into()], true).unwrap();
+        let path = login::entry_path(Login::Alerts).unwrap();
+        assert!(path.ends_with("autostart/opentern-alerts.desktop"), "{path:?}");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("Exec=\"/opt/Open tern/opentern\" --daemon"), "{text}");
-        login::set(exe, &[], false).unwrap();
+        // The window's own entry sits beside it, and goes on its own.
+        login::set(Login::App, exe, &[], true).unwrap();
+        let app = login::entry_path(Login::App).unwrap();
+        assert!(app.ends_with("autostart/opentern.desktop"), "{app:?}");
+        let text = std::fs::read_to_string(&app).unwrap();
+        assert!(text.contains("Exec=\"/opt/Open tern/opentern\"\n"), "{text}");
+        assert!(text.contains("Name=Opentern\n"), "{text}");
+        login::set(Login::Alerts, exe, &[], false).unwrap();
         assert!(!path.exists());
+        assert!(app.exists());
+        login::set(Login::App, exe, &[], false).unwrap();
+        assert!(!app.exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

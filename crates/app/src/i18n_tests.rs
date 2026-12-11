@@ -220,6 +220,7 @@ const ERRORS: &[&str] = &[
     "engine/src/quant/portfolio.rs",
     "core/src/transfer.rs",
     "core/src/handoff.rs",
+    "core/src/nearby.rs",
     "core/src/update.rs",
     "data/src",
 ];
@@ -353,7 +354,8 @@ fn texts() -> Texts {
         }
     }
     add(&mut all, opentern_data::provider::NO_INTERNET, true);
-    add(&mut all, "Couldn't reach the data service.", true);
+    add(&mut all, opentern_data::provider::KEY_REFUSED, true);
+    add(&mut all, opentern_data::provider::UNREACHABLE, true);
     add(&mut all, opentern_data::provider::GONE, true);
     for m in [
         opentern_data::nyfed::DAILY_ONLY,
@@ -379,6 +381,18 @@ fn texts() -> Texts {
         m.plots.iter().for_each(|p| one(p.title));
         m.hlines.iter().for_each(|p| one(p.title));
         m.fills.iter().for_each(|p| one(p.title));
+    }
+    // The forex sessions (the Calendar's Sessions view).
+    for s in &opentern_series::builtins::FX_SESSIONS {
+        add(&mut all, s.name, false);
+    }
+    // The Calendar's markets and the picker's regions.
+    for m in crate::side::CAL_MARKETS {
+        add(&mut all, m.name, false);
+        add(&mut all, m.short, false);
+    }
+    for r in crate::side::REGIONS {
+        add(&mut all, r, false);
     }
     all
 }

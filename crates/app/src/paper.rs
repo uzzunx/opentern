@@ -156,12 +156,22 @@ impl App {
         }
     }
 
-    /// The latest price of a symbol: the chart's last bar, else its quote.
+    /// The latest price of a symbol: a live chart's, else its quote. Never
+    /// a replayed, cached or reshaped (Heikin Ashi, Renko) close: paper
+    /// orders filled on those.
     pub(crate) fn last_price(&self, id: &str) -> Option<f64> {
-        if id == self.chart.symbol.id {
-            return self.chart.bars.last().map(|b| b.close);
-        }
-        self.quotes.get(id).map(|q| q.0)
+        self.chart_price(id).or_else(|| self.quotes.get(id).map(|q| q.0))
+    }
+
+    /// A symbol's price as a live chart (the main one or a split's) has
+    /// it, from that chart's own feed. None while the chart loads, is
+    /// offline or replays.
+    pub(crate) fn chart_price(&self, id: &str) -> Option<f64> {
+        let slots = self.slots.iter().flatten().map(|s| &s.chart);
+        std::iter::once(&self.chart)
+            .chain(slots)
+            .filter(|c| c.symbol.id == id && c.status == opentern_data::hub::Status::Live)
+            .find_map(|c| c.last_price())
     }
 
     /// A symbol's currency: from its details when they're loaded (the
@@ -508,7 +518,7 @@ impl App {
         // Buy / Sell.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (buy, label, c) in [(true, tr("Buy"), t.pos), (false, tr("Sell"), t.neg)] {
+            for (buy, label, c) in [(true, tr("Buy"), t.up()), (false, tr("Sell"), t.down())] {
                 let on = self.paper.buy == buy;
                 let (r, resp) = ui.allocate_exact_size(vec2(119.0, 30.0), Sense::click());
                 let fill = if on { c } else { t.card };
@@ -604,7 +614,9 @@ impl App {
         (self.paper.price, self.paper.limit, self.paper.offset) = (price, limit, offset);
         // Take-profit and stop-loss.
         let reference = match self.paper.kind {
-            OrderType::Market | OrderType::Trailing => last,
+            OrderType::Market => last,
+            // Where the trailing stop would trigger from the price now.
+            OrderType::Trailing => last.map(|l| if self.paper.buy { l + offset } else { l - offset }),
             OrderType::StopLimit => Some(self.paper.limit),
             _ => Some(self.paper.price),
         };
@@ -630,7 +642,7 @@ impl App {
         ui.add_space(8.0);
         let side = if self.paper.buy { tr("Buy") } else { tr("Sell") };
         let label = format!("{side} {} {}", qty_text(self.paper.qty), short(&sym));
-        let c = if self.paper.buy { t.pos } else { t.neg };
+        let c = if self.paper.buy { t.up() } else { t.down() };
         let (r, resp) = ui.allocate_exact_size(vec2(244.0, 34.0), Sense::click());
         let hover = crate::motion::hover(&resp);
         ui.painter()
@@ -901,7 +913,7 @@ impl App {
                         (short(&p.symbol), t.text),
                         (
                             if p.qty > 0.0 { tr("Long") } else { tr("Short") }.to_string(),
-                            if p.qty > 0.0 { t.pos } else { t.neg },
+                            if p.qty > 0.0 { t.up() } else { t.down() },
                         ),
                         (qty_text(p.qty), t.text),
                         (num(p.avg), t.text),
@@ -954,13 +966,13 @@ impl App {
                             tr("Stop loss")
                         }
                     } else {
-                        o.kind.name()
+                        order_name(o.kind.name())
                     };
                     let cells = [
                         (short(&o.symbol), t.text),
                         (
                             if o.buy { tr("Buy") } else { tr("Sell") }.to_string(),
-                            if o.buy { t.pos } else { t.neg },
+                            if o.buy { t.up() } else { t.down() },
                         ),
                         (kind.to_string(), t.text2),
                         (qty_text(o.qty), t.text),
@@ -1007,7 +1019,7 @@ impl App {
                         (short(&f.symbol), t.text),
                         (
                             if f.buy { tr("Buy") } else { tr("Sell") }.to_string(),
-                            if f.buy { t.pos } else { t.neg },
+                            if f.buy { t.up() } else { t.down() },
                         ),
                         (qty_text(f.qty), t.text),
                         (num(f.price), t.text),
@@ -1155,9 +1167,9 @@ fn signed(v: f64) -> String {
 
 fn tone(t: &Theme, v: f64) -> Color32 {
     if v > 0.0 {
-        t.pos
+        t.up()
     } else if v < 0.0 {
-        t.neg
+        t.down()
     } else {
         t.text
     }

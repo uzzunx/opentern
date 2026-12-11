@@ -19,6 +19,12 @@ pub struct Driver {
     /// Keys held down for the next frames (Ctrl to add to a selection).
     pub mods: Modifiers,
     sent_mods: Modifiers,
+    /// The mouse cursor the last `frame` asked for.
+    pub cursor: egui::CursorIcon,
+    /// The last text the app copied to the clipboard.
+    pub copied: Option<String>,
+    /// What the app told its window to do (move, maximize, close ...).
+    pub window_cmds: Vec<egui::ViewportCommand>,
 }
 
 impl Driver {
@@ -56,6 +62,9 @@ impl Driver {
             screen: vec2(1400.0, 900.0),
             mods: Modifiers::NONE,
             sent_mods: Modifiers::NONE,
+            cursor: egui::CursorIcon::Default,
+            copied: None,
+            window_cmds: Vec::new(),
         };
         d.wait(|a| !a.chart.bars.is_empty());
         d
@@ -77,8 +86,20 @@ impl Driver {
         };
         self.sent_mods = self.mods;
         let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| app.frame(ui));
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.run_logic(ui.ctx());
+            app.frame(ui)
+        });
         out.textures_delta.clear();
+        self.cursor = out.platform_output.cursor_icon;
+        for c in out.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = c {
+                self.copied = Some(text);
+            }
+        }
+        if let Some(v) = out.viewport_output.remove(&egui::ViewportId::ROOT) {
+            self.window_cmds.extend(v.commands);
+        }
     }
 
     /// Runs a frame and returns every piece of text it painted.
@@ -97,7 +118,10 @@ impl Driver {
             ..Default::default()
         };
         let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| app.frame(ui));
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.run_logic(ui.ctx());
+            app.frame(ui)
+        });
         out.textures_delta.clear();
         let mut texts = Vec::new();
         for c in &out.shapes {
@@ -127,7 +151,10 @@ impl Driver {
             ..Default::default()
         };
         let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| app.frame(ui));
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.run_logic(ui.ctx());
+            app.frame(ui)
+        });
         out.textures_delta.clear();
         let mut all = Vec::new();
         for c in &out.shapes {
@@ -155,7 +182,10 @@ impl Driver {
             ..Default::default()
         };
         let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| app.frame(ui));
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.run_logic(ui.ctx());
+            app.frame(ui)
+        });
         out.textures_delta.clear();
         let mut found = None;
         for c in &out.shapes {
@@ -181,7 +211,10 @@ impl Driver {
             ..Default::default()
         };
         let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| app.frame(ui));
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.run_logic(ui.ctx());
+            app.frame(ui)
+        });
         out.textures_delta.clear();
         let mut found = Vec::new();
         for c in &out.shapes {
@@ -208,7 +241,10 @@ impl Driver {
             ..Default::default()
         };
         let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| app.frame(ui));
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.run_logic(ui.ctx());
+            app.frame(ui)
+        });
         out.textures_delta.clear();
         let mut found = Vec::new();
         for c in &out.shapes {
@@ -219,9 +255,11 @@ impl Driver {
 
     /// Runs frames until `f` holds (data arrives on other threads). A time
     /// limit, not a frame count: shared CI runners are several times slower
-    /// than a desktop.
+    /// than a desktop, and a macOS one ran past 30 s on the Strategy Lab's
+    /// runs (Dec 2026; 2 s here). Waiting longer costs nothing when it
+    /// passes, only a slower report when something is really stuck.
     pub fn wait(&mut self, f: impl Fn(&App) -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
         while std::time::Instant::now() < deadline {
             self.frame(vec![]);
             if f(&self.app) {
@@ -240,7 +278,7 @@ impl Driver {
         self.frame(vec![Event::PointerMoved(p)]);
     }
 
-    fn button(p: Pos2, pressed: bool) -> Event {
+    pub(crate) fn button(p: Pos2, pressed: bool) -> Event {
         Event::PointerButton {
             pos: p,
             button: PointerButton::Primary,
@@ -374,6 +412,92 @@ mod tests {
         assert!(d.app.chart_ui.draw.selected.is_some(), "selected");
         d.key(Key::Delete, Modifiers::NONE);
         assert!(d.app.chart.drawings.is_empty(), "deleted");
+        assert_eq!(d.app.panics, 0);
+    }
+
+    /// Issue #80, as on TradingView: Shift locks a line flat or upright
+    /// while drawing, and moves a drawing straight; Ctrl flips the magnet
+    /// for the moment.
+    #[test]
+    fn shift_draws_straight_and_ctrl_flips_the_magnet() {
+        let mut d = Driver::new("straight");
+        d.pick(Tool::TrendLine);
+        d.mods = Modifiers::SHIFT;
+        d.click(d.at(0.3, 0.5));
+        d.click(d.at(0.6, 0.53));
+        let flat = d.app.chart.drawings[0].clone();
+        assert_eq!(flat.pts[0].p, flat.pts[1].p, "flat");
+        assert_ne!(flat.pts[0].t, flat.pts[1].t);
+        d.click(d.at(0.4, 0.8));
+        d.click(d.at(0.405, 0.3));
+        let up = d.app.chart.drawings[1].clone();
+        assert_eq!(up.pts[0].t, up.pts[1].t, "upright");
+        assert_ne!(up.pts[0].p, up.pts[1].p);
+        d.mods = Modifiers::NONE;
+        d.key(Key::Escape, Modifiers::NONE);
+        d.app.chart.drawings.truncate(1);
+
+        // Shift-drag the flat line: it moves straight across, no measure.
+        let mid = d.at(0.45, 0.5);
+        d.mods = Modifiers::SHIFT;
+        d.drag(mid, mid + vec2(80.0, 12.0));
+        d.mods = Modifiers::NONE;
+        let moved = d.app.chart.drawings[0].clone();
+        assert!(d.app.chart_ui.draw.measure().is_none(), "moved, not measured");
+        assert_ne!(moved.pts[0].t, flat.pts[0].t, "moved in time");
+        assert_eq!(moved.pts[0].p, flat.pts[0].p, "not in price");
+        // A Shift-drag on an empty spot still measures.
+        d.mods = Modifiers::SHIFT;
+        d.drag(d.at(0.2, 0.15), d.at(0.3, 0.2));
+        d.mods = Modifiers::NONE;
+        assert!(d.app.chart_ui.draw.measure().is_some(), "measured");
+        d.key(Key::Escape, Modifiers::NONE);
+
+        // Horizontal lines down the chart: how many land on a bar's
+        // open, high, low or close.
+        let snapped = |d: &mut Driver, mods: Modifiers, magnet: bool| {
+            d.app.chart.drawings.clear();
+            d.app.layout.magnet = magnet;
+            d.pick(Tool::HorizontalLine);
+            d.mods = mods;
+            for k in 0..40 {
+                d.click(d.at(0.5, 0.05 + k as f32 * 0.0225));
+            }
+            d.mods = Modifiers::NONE;
+            d.key(Key::Escape, Modifiers::NONE);
+            let bars = &d.app.chart.bars;
+            d.app
+                .chart
+                .drawings
+                .iter()
+                .filter(|l| {
+                    bars.iter()
+                        .find(|b| b.time == l.pts[0].t)
+                        .is_some_and(|b| [b.open, b.high, b.low, b.close].contains(&l.pts[0].p))
+                })
+                .count()
+        };
+        assert_eq!(snapped(&mut d, Modifiers::NONE, false), 0, "no magnet");
+        assert!(snapped(&mut d, Modifiers::COMMAND, false) > 0, "Ctrl turns it on");
+        assert!(snapped(&mut d, Modifiers::NONE, true) > 0, "magnet on");
+        assert_eq!(snapped(&mut d, Modifiers::COMMAND, true), 0, "Ctrl turns it off");
+
+        // Other keys, set in Settings: Alt for straight lines.
+        d.app
+            .keys
+            .set_hold(crate::keys::Hold::Straight, Some(crate::keys::Mod::Alt));
+        d.app.chart.drawings.clear();
+        d.pick(Tool::TrendLine);
+        d.mods = Modifiers::SHIFT;
+        d.click(d.at(0.3, 0.5));
+        d.click(d.at(0.6, 0.53));
+        d.mods = Modifiers::ALT;
+        d.click(d.at(0.3, 0.5));
+        d.click(d.at(0.6, 0.53));
+        d.mods = Modifiers::NONE;
+        let l = &d.app.chart.drawings;
+        assert_ne!(l[0].pts[0].p, l[0].pts[1].p, "Shift does nothing now");
+        assert_eq!(l[1].pts[0].p, l[1].pts[1].p, "Alt does");
         assert_eq!(d.app.panics, 0);
     }
 
@@ -710,6 +834,48 @@ mod tests {
         d.key(Key::Z, Modifiers::COMMAND);
         let back = d.app.chart.drawings.iter().find(|x| x.id == long.id).unwrap();
         assert_eq!(back.pts[1].p, long.pts[1].p, "undo");
+        assert_eq!(d.app.panics, 0);
+    }
+
+    /// The copy button right of each price in a position's panel names
+    /// what it copies in its tooltip, copies that price as the field
+    /// shows it, and changes nothing.
+    #[test]
+    fn a_positions_prices_copy() {
+        let mut d = Driver::new("position-copy");
+        d.pick(Tool::LongPosition);
+        d.click(d.at(0.5, 0.5));
+        let long = d.app.chart.drawings.last().cloned().expect("placed");
+        d.ctx
+            .data_mut(|m| m.insert_temp(egui::Id::new("fib-levels-open"), long.id));
+        d.frame(vec![]);
+        let decimals = d.app.chart.precision();
+        let rows = [
+            (0, "Entry", "Copy entry"),
+            (1, "Take profit", "Copy take profit"),
+            (2, "Stop loss", "Copy stop loss"),
+        ];
+        for (k, name, tip) in rows {
+            let r = d.text_rect(name).expect("the panel shows its prices");
+            // The copy button on the price's row.
+            let copy = d
+                .text_rects(crate::icons::ph::COPY)
+                .into_iter()
+                .find(|c| (c.center().y - r.center().y).abs() < 6.0 && c.left() > r.right())
+                .expect("a copy button on the row");
+            // Held still on it, its tooltip shows.
+            d.move_to(copy.center());
+            for _ in 0..60 {
+                d.frame(vec![]);
+            }
+            assert!(d.text_rect(tip).is_some(), "the tooltip {tip}");
+            d.click(copy.center());
+            d.frame(vec![]);
+            let want = format!("{:.decimals$}", long.pts[k].p);
+            assert_eq!(d.copied.as_deref(), Some(want.as_str()), "{name}");
+        }
+        let now = d.app.chart.drawings.iter().find(|x| x.id == long.id).unwrap();
+        assert_eq!(now.pts, long.pts, "copying changes nothing");
         assert_eq!(d.app.panics, 0);
     }
 
@@ -1101,6 +1267,42 @@ mod tests {
         assert_eq!(d.app.panics, 0);
     }
 
+    /// An indicator's ⋯ menu → Move to → New pane below: a press in the
+    /// nested menu isn't taken for a click outside the menu.
+    #[test]
+    fn move_to_puts_an_indicator_in_a_new_pane() {
+        let mut d = Driver::new("move-to-pane");
+        d.frame(vec![]);
+        let vol = match d.app.chart.studies.iter().find(|s| s.meta().id == "volume") {
+            Some(s) => s.uid,
+            None => {
+                d.app.add_study(opentern_series::builtins::by_id("volume").unwrap());
+                d.app.chart.studies.last().unwrap().uid
+            }
+        };
+        let at = d.at(0.2, 0.2);
+        d.app.chart_actions(vec![crate::chart::ui::Action::StudyMenu(vol, at)]);
+        d.frame(vec![]);
+        let row = d.text_rect("Move to").expect("Move to in the menu");
+        d.move_to(row.center());
+        d.frame(vec![]);
+        d.frame(vec![]);
+        let item = d.text_rect("New pane below").expect("the nested menu");
+        // Across to it, as a hand moves.
+        for k in 1..=10 {
+            let p = row.center() + (item.center() - row.center()) * (k as f32 / 10.0);
+            d.move_to(p);
+        }
+        d.frame(vec![Driver::button(item.center(), true)]);
+        d.frame(vec![Driver::button(item.center(), false)]);
+        d.frame(vec![]);
+        let pane = d.app.chart.studies.iter().find(|s| s.uid == vol).unwrap().pane;
+        assert_ne!(pane, 0, "volume has a pane of its own");
+        assert_eq!(d.app.chart.panes[1].id, pane, "right under the price chart");
+        assert!(d.app.study_menu.is_none(), "the menu closed");
+        assert_eq!(d.app.panics, 0);
+    }
+
     #[test]
     fn calendar_lists_fold_and_stay_folded() {
         let mut d = Driver::new("calendar-fold");
@@ -1110,7 +1312,7 @@ mod tests {
         let pills = |d: &mut Driver| d.all_texts().iter().filter(|(t, _)| t == "Closed").count();
         let before = pills(&mut d);
         assert!(before > 0, "holidays are listed");
-        let head = d.text_rect("US Markets").expect("the US section");
+        let head = d.text_rect("USA").expect("the US section");
         d.click(head.center());
         d.frame(vec![]);
         assert!(pills(&mut d) < before, "the US list folded");
@@ -1123,7 +1325,7 @@ mod tests {
         d.app.side.cal_tab = crate::side::CalTab::Holidays;
         d.frame(vec![]);
         assert!(pills(&mut d) < before, "still folded after a restart");
-        let head = d.text_rect("US Markets").unwrap();
+        let head = d.text_rect("USA").unwrap();
         d.click(head.center());
         d.frame(vec![]);
         assert_eq!(pills(&mut d), before, "open again");
@@ -1789,6 +1991,40 @@ mod tests {
         assert_eq!(d.app.panics, 0);
     }
 
+    /// A strategy with `use_bar_magnifier` asks for the chart symbol's
+    /// lower timeframe (10 minutes on the hourly chart); once it's in, the
+    /// strategy runs again, its fills along those bars (issue #51).
+    #[test]
+    fn the_bar_magnifier_fetches_the_lower_timeframe() {
+        let mut d = Driver::new("magnifier");
+        assert_eq!(d.app.chart.tf.label(), "1h");
+        let dir = d.app.scripts_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mag.pine"),
+            "//@version=6\nstrategy(\"Mag\", use_bar_magnifier = true)\nf = ta.sma(close, 5)\ns = ta.sma(close, 20)\n\
+             if ta.crossover(f, s)\n    strategy.entry(\"L\", strategy.long)\nstrategy.exit(\"X\", \"L\", profit = 50, loss = 50)\nplot(f)\n",
+        )
+        .unwrap();
+        d.app.add_script("mag.pine");
+        let key = opentern_pine::feed_key(&d.app.chart.symbol.id, opentern_core::Timeframe::parse("10").unwrap());
+        d.wait(|a| a.feeds.read().unwrap().contains_key(&key));
+        // Run again with the feed in: nothing more wanted, trades made.
+        d.wait(|a| {
+            a.chart.studies.iter().any(|s| {
+                s.inst
+                    .latest_state()
+                    .and_then(|st| st.downcast_ref::<opentern_pine::PineStudy>())
+                    .is_some_and(|p| {
+                        p.wanted().is_empty()
+                            && p.read_feeds().iter().any(|(_, tf)| tf.label() == "10m")
+                            && p.broker().is_some_and(|b| !b.trades.is_empty())
+                    })
+            })
+        });
+        assert_eq!(d.app.panics, 0);
+    }
+
     /// The bundled script keeps its immediate symbol search and applies
     /// the chosen symbol on confirmation, before its first chart run.
     #[test]
@@ -1905,6 +2141,72 @@ mod tests {
         assert_eq!(d.app.panics, 0);
     }
 
+    /// The bundled Open Interest reads the chart's perpetual's `…_OI`
+    /// ticker (a spot pair's: the same exchange's perpetual) and draws it as
+    /// candles, the same values a script reading the ticker gets.
+    #[test]
+    fn open_interest_is_built_in() {
+        let mut d = Driver::new("open-interest");
+        let dir = d.app.scripts_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("oi.pine"),
+            "//@version=6\nindicator(\"OI close\")\nplot(request.security(\"Bybit:BTCUSDT.P_OI\", timeframe.period, close))\n",
+        )
+        .unwrap();
+        d.app.open_symbol(opentern_core::Symbol::bare("BYBIT:BTCUSDT"));
+        d.wait(|a| a.chart.symbol.id == "BYBIT:BTCUSDT" && a.chart.bars.len() > 100);
+        let b = crate::sources::BUNDLED
+            .iter()
+            .find(|b| b.name == "Open Interest")
+            .unwrap();
+        // No inputs to confirm: it goes straight on the chart.
+        assert!(!d.app.add_script(b.file));
+        assert!(d.app.scripts.last().is_some_and(|r| r.compile_error.is_none()));
+        d.app.add_script("oi.pine");
+        let id = format!("pine:{}", b.file);
+        let plots = |a: &crate::app::App, id: &str| {
+            a.chart
+                .studies
+                .iter()
+                .find(|s| s.meta().id == id)
+                .map(|s| s.inst.out.plots.clone())
+                .unwrap_or_default()
+        };
+        let ready = |a: &crate::app::App, id: &str| {
+            plots(a, id)
+                .last()
+                .is_some_and(|p| p.len() > 30 && p[p.len() - 30..].iter().all(|v| v.is_finite()))
+        };
+        d.wait(|a| ready(a, &id) && ready(a, "pine:oi.pine"));
+        assert!(
+            d.app
+                .feeds_state
+                .reqs
+                .values()
+                .all(|r| r.symbol.ends_with("BTCUSDT.P_OI")),
+            "{:?}",
+            d.app
+                .feeds_state
+                .reqs
+                .values()
+                .map(|r| r.symbol.clone())
+                .collect::<Vec<_>>()
+        );
+        let s = d.app.chart.studies.iter().find(|s| s.meta().id == id).unwrap();
+        assert_eq!(s.meta().name, "Open Interest");
+        assert_eq!(s.meta().placement, opentern_series::study::Placement::Pane);
+        // Its candles close where the script's plot does ("Bybit:" read as
+        // "BYBIT:", TradingView's way).
+        let (oi, other) = (plots(&d.app, &id), plots(&d.app, "pine:oi.pine"));
+        let (close, mine) = (oi.last().unwrap(), &other[0]);
+        let n = close.len();
+        for i in n - 30..n {
+            assert_eq!(close[i], mine[i], "bar {i}");
+        }
+        assert_eq!(d.app.panics, 0);
+    }
+
     #[test]
     fn execution_marks_style_controls_are_available_from_strategy_properties() {
         let mut d = Driver::new("execution-marks-style");
@@ -1925,7 +2227,15 @@ mod tests {
             d.frame(vec![]);
         }
         let texts = d.texts();
-        for name in ["Trades on chart", "Signal labels", "Quantity"] {
+        for name in [
+            "Trades on chart",
+            "Signal labels",
+            "Quantity",
+            "Trade links",
+            "Position average price",
+            "Bar magnifier",
+            "Fill on real prices",
+        ] {
             assert!(texts.iter().any(|t| t == name), "missing {name}: {texts:?}");
         }
         // At the bottom of the form: scroll to it, then its switch, right
@@ -1939,8 +2249,10 @@ mod tests {
         for _ in 0..8 {
             d.frame(vec![]);
         }
-        let label = d.text_rect("Signal labels").unwrap();
-        d.click(pos2(label.left() + 178.0, label.center().y));
+        for name in ["Signal labels", "Trade links"] {
+            let label = d.text_rect(name).unwrap();
+            d.click(pos2(label.left() + 178.0, label.center().y));
+        }
         let ok = d.text_rect("Ok").unwrap().center();
         d.click(ok);
         assert!(
@@ -1948,8 +2260,16 @@ mod tests {
             "Ok should close Strategy settings; click at {ok:?}"
         );
         let style = d.app.strategy_mark_style("marks.pine");
-        assert!(style.trades && !style.signal_labels && style.quantity, "{style:?}");
-        d.wait(|a| a.chart.marks.as_ref().is_some_and(|m| !m.style.signal_labels));
+        assert!(
+            style.trades && !style.signal_labels && style.quantity && !style.links && style.average,
+            "{style:?}"
+        );
+        d.wait(|a| {
+            a.chart
+                .marks
+                .as_ref()
+                .is_some_and(|m| !m.style.signal_labels && !m.style.links)
+        });
     }
 
     #[test]
@@ -2186,6 +2506,8 @@ mod tests {
             .uid;
         d.app.save_alert(Alert {
             symbol: d.app.chart.symbol.id.clone(),
+            // On the chart's interval, as the alert dialog makes it.
+            tf: d.app.chart.tf.label(),
             condition: Condition::Script {
                 uid,
                 study: "Ping".into(),
@@ -2271,6 +2593,41 @@ mod tests {
 mod formula_tests {
     use super::*;
 
+    /// Keys that land in one frame (a slow one) all reach the dialog the
+    /// first opens, and none acts on the chart behind it (issue #79).
+    #[test]
+    fn keys_in_one_frame_go_to_the_dialog_they_open() {
+        let mut d = Driver::new("same-frame-keys");
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let right = d.app.chart.view.right;
+        d.frame(vec![
+            key(Key::A),
+            Event::Text("a".into()),
+            key(Key::A),
+            Event::Text("a".into()),
+            key(Key::ArrowLeft),
+            key(Key::P),
+            Event::Text("p".into()),
+            key(Key::L),
+            Event::Text("l".into()),
+        ]);
+        assert!(
+            matches!(&d.app.modal, Some(crate::dialogs::Modal::Symbol(s)) if s.query == "AAPL"),
+            "every letter typed"
+        );
+        assert_eq!(d.app.chart.view.right, right, "the arrow key stays with the dialog");
+        d.key(Key::Escape, Modifiers::NONE);
+        d.frame(vec![Event::Text("1".into()), Event::Text("5".into())]);
+        assert!(matches!(&d.app.modal, Some(crate::dialogs::Modal::Interval(s)) if s == "15"));
+        assert_eq!(d.app.panics, 0);
+    }
+
     /// Typing a formula and pressing Enter at once opens the formula, not a
     /// symbol left over from before the search answered.
     #[test]
@@ -2344,7 +2701,7 @@ mod formula_tests {
             unreachable!()
         };
         s.got = s.seq - 1;
-        let first = s.results[0].id.clone();
+        let first = top_row(&d.app, "ETH").id;
         d.key(Key::Enter, Modifiers::NONE);
         for _ in 0..10 {
             d.frame(vec![]);
@@ -2360,6 +2717,26 @@ mod formula_tests {
         assert_eq!(d.app.chart.symbol.id, first);
     }
 
+    /// The search's highlighted row for `query` (upper case): its results
+    /// with an exact ticker first, then the watchlist's matches (as the
+    /// dialog lifts them).
+    fn top_row(app: &crate::app::App, query: &str) -> opentern_core::Symbol {
+        let Some(crate::dialogs::Modal::Symbol(s)) = &app.modal else {
+            unreachable!()
+        };
+        let rank = |x: &opentern_core::Symbol| {
+            let t = x.ticker().to_uppercase();
+            if t == query {
+                0
+            } else if app.watching(&x.id) && (t.starts_with(query) || x.description.to_uppercase().starts_with(query)) {
+                1
+            } else {
+                2
+            }
+        };
+        s.results.iter().min_by_key(|x| rank(x)).cloned().expect("results")
+    }
+
     /// Search rows carry a price, Shift+Enter stars the highlighted row
     /// into the watchlist (and out again) without closing, and Tab steps
     /// through the kinds.
@@ -2371,10 +2748,7 @@ mod formula_tests {
             d.frame(vec![Event::Text(ch.to_string())]);
         }
         d.wait(|a| matches!(&a.modal, Some(Modal::Symbol(s)) if s.got == s.seq && !s.results.is_empty()));
-        let first = match &d.app.modal {
-            Some(Modal::Symbol(s)) => s.results[0].clone(),
-            _ => unreachable!(),
-        };
+        let first = top_row(&d.app, "SOL");
         d.wait(|a| {
             a.quotes.contains_key(&first.id)
                 || matches!(&a.modal, Some(Modal::Symbol(s)) if s.peek.contains_key(&first.id))
@@ -2394,7 +2768,7 @@ mod formula_tests {
         d.key(Key::Tab, Modifiers::NONE);
         d.frame(vec![]);
         let filter = |d: &Driver| match &d.app.modal {
-            Some(Modal::Symbol(s)) => s.filter,
+            Some(Modal::Symbol(s)) => s.filter.kind,
             _ => panic!("search closed"),
         };
         assert_eq!(filter(&d), Some(opentern_core::AssetKind::Crypto));
@@ -2439,6 +2813,86 @@ mod formula_tests {
                 }
             }
         }
+    }
+
+    /// Search's filter narrows what comes back (the worker filters before
+    /// it cuts the list short), is kept for the next search, and drops an
+    /// exchange that doesn't go with a new kind.
+    #[test]
+    fn the_search_filter_narrows_and_is_kept() {
+        use crate::dialogs::{Modal, SymbolSearch};
+        use opentern_core::{AssetKind, SearchFilter};
+        let mut d = Driver::new("search-filter");
+        d.app.modal = Some(Modal::Symbol(SymbolSearch::new("A")));
+        d.frame(vec![]);
+        let nasdaq = SearchFilter {
+            kind: Some(AssetKind::Stock),
+            exchanges: vec!["NASDAQ".into()],
+            perp: None,
+        };
+        if let Some(Modal::Symbol(s)) = &mut d.app.modal {
+            s.filter = nasdaq.clone();
+        }
+        d.frame(vec![]);
+        d.wait(|a| matches!(&a.modal, Some(Modal::Symbol(s)) if s.got == s.seq && !s.results.is_empty()));
+        let Some(Modal::Symbol(s)) = &d.app.modal else {
+            unreachable!()
+        };
+        assert!(
+            s.results.iter().all(|r| nasdaq.admits(r)),
+            "{:?}",
+            s.results.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
+        assert_eq!(d.app.search_filter(), nasdaq, "the filter wasn't kept");
+        // The next search starts with it.
+        d.app.modal = Some(Modal::Symbol(SymbolSearch::new("")));
+        d.frame(vec![]);
+        let filter = |d: &Driver| match &d.app.modal {
+            Some(Modal::Symbol(s)) => s.filter.clone(),
+            _ => panic!("search closed"),
+        };
+        assert_eq!(filter(&d), nasdaq);
+        // Tab to Funds keeps NASDAQ; back past Stocks to Crypto drops it.
+        d.key(Key::Tab, Modifiers::NONE);
+        d.frame(vec![]);
+        assert_eq!(filter(&d).kind, Some(AssetKind::Fund));
+        assert_eq!(filter(&d).exchanges, ["NASDAQ"]);
+        d.key(Key::Tab, Modifiers::SHIFT);
+        d.frame(vec![]);
+        d.key(Key::Tab, Modifiers::SHIFT);
+        d.frame(vec![]);
+        assert_eq!(filter(&d).kind, Some(AssetKind::Crypto));
+        assert!(filter(&d).exchanges.is_empty(), "NASDAQ lists no coins");
+        assert_eq!(d.app.search_filter(), filter(&d));
+    }
+
+    /// Picked exchanges show as tags under the tabs; a tag's × shows the
+    /// pointing hand and takes off that exchange alone.
+    #[test]
+    fn a_tags_x_takes_off_its_exchange() {
+        use crate::dialogs::{Modal, SymbolSearch};
+        let mut d = Driver::new("search-tags");
+        d.app.set_search_filter(&opentern_core::SearchFilter {
+            exchanges: vec!["BINANCE".into(), "BYBIT".into()],
+            ..Default::default()
+        });
+        d.app.modal = Some(Modal::Symbol(SymbolSearch::new("")));
+        for _ in 0..5 {
+            d.frame(vec![]);
+        }
+        let texts = d.labelled_rects();
+        let tag = texts
+            .iter()
+            .find(|(t, ..)| t == "Binance")
+            .unwrap_or_else(|| panic!("no Binance tag: {texts:?}"))
+            .1;
+        // The × sits 30 px right of the name (10 px pad, 40 px of room).
+        let x = pos2(tag.right() + 16.0, tag.center().y);
+        d.move_to(x);
+        d.frame(vec![]);
+        assert_eq!(d.cursor, egui::CursorIcon::PointingHand, "no hand over the ×");
+        d.click(x);
+        assert_eq!(d.app.search_filter().exchanges, ["BYBIT"]);
     }
 
     /// The first term completes too: with the cursor back in it, Enter
@@ -2489,6 +2943,45 @@ mod formula_tests {
         assert!(d.app.chart.drawings.is_empty(), "a measure isn't a drawing");
         d.click(d.at(0.5, 0.5));
         assert!(d.app.chart_ui.draw.measure().is_none());
+    }
+
+    /// The Measure tool is one go (issue #63): a measure by drag or by two
+    /// clicks hands back to the cross and stays until the next click. Neither
+    /// it nor Zoom takes the cross's place on the toolbar, and a tool from a
+    /// group's list (Date and price range) lights that group's button.
+    #[test]
+    fn measure_is_one_go_and_keeps_the_cross_in_place() {
+        let mut d = Driver::new("measure-tool");
+        for two_clicks in [false, true] {
+            d.app.pick_tool(Tool::Measure);
+            let (a, b) = (d.at(0.3, 0.6), d.at(0.6, 0.3));
+            if two_clicks {
+                d.click(a);
+                d.click(b);
+            } else {
+                d.drag(a, b);
+            }
+            assert_eq!(d.app.layout.tool, Tool::Cross, "back to the cross");
+            let m = d.app.chart_ui.draw.measure().expect("the measure stays");
+            assert!(m.done && m.b.p > m.a.p);
+            d.click(d.at(0.5, 0.5));
+            assert!(d.app.chart_ui.draw.measure().is_none(), "the next click clears it");
+            assert_eq!(d.app.layout.tool, Tool::Cross);
+        }
+        d.app.pick_tool(Tool::Zoom);
+        assert_eq!(d.app.layout.tool, Tool::Zoom);
+        use crate::chart::draw::Group;
+        assert!(
+            d.app.layout.group_tools.iter().all(|(g, t)| g.tools().contains(t)),
+            "{:?}",
+            d.app.layout.group_tools
+        );
+        // A layout saved with the old mix-up shows the cross again.
+        d.app.layout.group_tools = vec![(Group::Cursors, Tool::Measure)];
+        assert_eq!(d.app.group_tool(Group::Cursors), Tool::Cross);
+        d.app.pick_tool(Tool::DatePriceRange);
+        assert_eq!(Tool::DatePriceRange.group(), Some(Group::Forecast));
+        assert_eq!(Tool::Measure.group(), None);
     }
 
     #[test]
@@ -2550,6 +3043,59 @@ mod formula_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(w.found());
+    }
+
+    /// Settings → General → Up/down colours, at the smallest window, in a
+    /// dark and a light theme: red up flips the app's direction colours and
+    /// the chart's bars, leaves status colours alone, and is saved.
+    #[test]
+    fn red_up_flips_the_app_and_the_chart() {
+        for (name, theme) in [("red-up-dark", "Tern Dark"), ("red-up-light", "Tern Light")] {
+            let mut d = Driver::new(name);
+            d.screen = vec2(1000.0, 640.0);
+            d.app.set_theme(&d.ctx, theme);
+            for _ in 0..30 {
+                d.frame(vec![]);
+            }
+            let base = d.app.t();
+            assert_eq!((base.up(), base.down()), (base.pos, base.neg));
+            let style = |d: &Driver| (d.app.chart.style.up_body, d.app.chart.style.down_body);
+            let green = style(&d);
+            let rgba = crate::chart::style::rgba;
+            assert_eq!(green, (rgba(base.pos), rgba(base.neg)));
+
+            d.app.open_settings(crate::settings::Cat::General);
+            let mut option = None;
+            for _ in 0..30 {
+                option = d
+                    .labelled_rects()
+                    .into_iter()
+                    .find(|(text, r, clip)| text == "Red up, green down" && clip.contains_rect(*r));
+                if option.is_some() {
+                    break;
+                }
+                d.scroll(pos2(600.0, 450.0), -15.0);
+            }
+            let (_, r, _) = option.expect("the option fits the smallest window");
+            d.click(r.center());
+            d.frame(vec![]);
+            assert!(d.app.store.settings().red_up);
+            let now = d.app.t();
+            assert_eq!((now.up(), now.down()), (base.neg, base.pos));
+            assert_eq!((now.pos, now.neg, now.warn), (base.pos, base.neg, base.warn));
+            assert_eq!(crate::strategy::tone(&now, 1.0), base.neg);
+
+            // The chart follows once it's drawn again.
+            d.app.settings = None;
+            for _ in 0..5 {
+                d.frame(vec![]);
+            }
+            assert_eq!(style(&d), (green.1, green.0), "the bars flipped");
+
+            let reopened = opentern_core::Store::open(&d.dir).unwrap();
+            assert!(reopened.settings().red_up);
+            assert_eq!(reopened.settings().theme, theme);
+        }
     }
 
     #[test]
@@ -2792,23 +3338,75 @@ mod formula_tests {
         assert!(d.texts().iter().any(|t| t == "Dividends"));
     }
 
+    /// Issue #46: a quote older than the live chart's last price (another
+    /// feed's, arriving late) neither moves the chart nor fires its alert,
+    /// and the watchlist shows the chart's price.
     #[test]
-    fn the_watchlist_and_the_chart_show_one_price() {
-        let mut d = Driver::new("one-price");
+    fn a_late_quote_leaves_the_chart_and_its_alerts_alone() {
+        use opentern_engine::alerts::{Alert, Condition, Freq, Op};
+        let mut d = Driver::new("late-quote");
         let id = d.app.chart.symbol.id.clone();
         d.wait(|a| a.quotes.contains_key(&a.chart.symbol.id));
-        // Demo charts and quotes are separate made-up paths; sync them here.
+        // Demo charts and quotes are separate made-up paths; as live here.
         d.app.demo = false;
-        let now = jiff::Timestamp::now().as_millisecond();
-        let p = d.app.chart.last_price().unwrap() * 1.01;
-        d.app.chart.take_quote(p, now);
-        assert_eq!(d.app.chart.last_price(), Some(p));
+        let p = d.app.chart.last_price().unwrap();
+        d.app.save_alert(Alert {
+            symbol: id.clone(),
+            condition: Condition::Price {
+                op: Op::Crossing,
+                value: p * 0.999,
+            },
+            freq: Freq::Once,
+            ..Alert::default()
+        });
         d.frame(vec![]);
-        assert_eq!(d.app.quotes[&id].0, p);
-        // A quote after the bar's period is over stays out of it.
-        let tf = d.app.chart.tf.millis().unwrap();
-        d.app.chart.take_quote(p * 2.0, now + 2 * tf);
+        d.app.on_quote(id.clone(), p * 0.998, p);
+        for _ in 0..3 {
+            d.frame(vec![]);
+        }
         assert_eq!(d.app.chart.last_price(), Some(p));
+        assert_eq!(d.app.quotes[&id].0, p);
+        assert!(d.app.alerts.log.is_empty(), "{:?}", d.app.alerts.log);
+        assert!(d.app.alerts.list[0].0.active);
+    }
+
+    /// A replay shows the past: price alerts and paper orders on its
+    /// symbol keep to the live price (both took the replayed bars).
+    #[test]
+    fn a_replay_fires_no_alerts_and_fills_no_paper_orders() {
+        use opentern_engine::alerts::{Alert, Condition, Freq, Op};
+        let mut d = Driver::new("replay-alerts");
+        let id = d.app.chart.symbol.id.clone();
+        d.wait(|a| a.quotes.contains_key(&a.chart.symbol.id));
+        let live = d.app.chart.last_price().unwrap();
+        // The replay starts where the price was furthest from now.
+        let n = d.app.chart.bars.len();
+        let (cut, far) = (n / 4..n - 2)
+            .map(|i| (i, d.app.chart.bars[i].close))
+            .max_by(|a, b| (a.1 - live).abs().total_cmp(&(b.1 - live).abs()))
+            .unwrap();
+        assert!((far - live).abs() > 0.0);
+        d.app.save_alert(Alert {
+            symbol: id.clone(),
+            condition: Condition::Price {
+                op: Op::Crossing,
+                value: (far + live) / 2.0,
+            },
+            freq: Freq::OncePerBar,
+            ..Alert::default()
+        });
+        for _ in 0..3 {
+            d.frame(vec![]);
+        }
+        let fired = d.app.alerts.log.len();
+        d.app.chart.replay_from(cut);
+        assert!(d.app.chart.replaying());
+        assert_eq!(d.app.chart.bars.last().unwrap().close, far);
+        for _ in 0..3 {
+            d.frame(vec![]);
+        }
+        assert_eq!(d.app.alerts.log.len(), fired, "{:?}", d.app.alerts.log);
+        assert_ne!(d.app.last_price(&id), Some(far));
     }
 
     /// Too narrow for the bottom tabs: the open one is scrolled into view,
@@ -3038,7 +3636,16 @@ mod formula_tests {
 
         // Date range sync shows the same span on charts of different widths
         // (it assumed 800 px for the leader, and didn't redo it on a resize).
+        // Both charts need their bars first (on a slow runner the second
+        // one's came after the check). One whose bars come in after the
+        // sync is on is synced once they do.
+        d.wait(|a| a.slots.iter().flatten().all(|s| !s.chart.bars.is_empty()));
+        let bars = d.app.with_slot(1, |a| std::mem::take(&mut a.chart.bars)).unwrap();
         d.app.multi.sync.date_range = true;
+        for _ in 0..4 {
+            d.frame(vec![]);
+        }
+        d.app.with_slot(1, |a| a.chart.bars = bars);
         for _ in 0..4 {
             d.frame(vec![]);
         }
@@ -3349,6 +3956,147 @@ mod formula_tests {
         assert_eq!(d.app.panics, 0);
     }
 
+    /// Windows and Linux: the workspace row is our title bar (issue #63).
+    /// Its buttons minimize, maximize and close; its empty part moves the
+    /// window and a double-click there maximizes; a pill keeps its clicks.
+    #[test]
+    fn our_title_bar_moves_maximizes_and_closes_the_window() {
+        use egui::ViewportCommand as V;
+        let mut d = Driver::new("own-titlebar");
+        d.app.modal = None;
+        d.app.own_titlebar = true;
+        d.app.rename_workspace(0, "First");
+        d.frame(vec![]);
+        let y = crate::workspaces::BAR_H / 2.0;
+        // The window buttons stand in columns over the top bar's full
+        // screen, snapshot and Settings, and Settings over the right rail.
+        use crate::icons::ph;
+        let below = |d: &mut Driver, glyph: &str| {
+            d.text_rects(glyph)
+                .into_iter()
+                .filter(|r| {
+                    r.center().y > crate::workspaces::BAR_H
+                        && r.center().y < crate::workspaces::BAR_H + crate::shell::TOP_H
+                })
+                .map(|r| r.center())
+                .max_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap_or_else(|| panic!("{glyph:?} isn't in the top bar"))
+        };
+        let gear = below(&mut d, ph::GEAR_SIX);
+        let camera = below(&mut d, ph::CAMERA);
+        let full = below(&mut d, ph::CORNERS_OUT);
+        let rail = d
+            .text_rects(crate::shell::Widget::ALL[0].icon())
+            .into_iter()
+            .map(|r| r.center())
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .unwrap();
+        assert!(
+            (gear.x - rail.x).abs() < 1.0,
+            "Settings, the rail: {} against {}",
+            gear.x,
+            rail.x
+        );
+        assert!(gear.x > d.screen.x - 40.0);
+        // Their glyphs are drawn shapes: each button is found by its column.
+        let (min, max, close) = (pos2(full.x, y), pos2(camera.x, y), pos2(gear.x, y));
+        for (at, want) in [(min, V::Minimized(true)), (max, V::Maximized(true)), (close, V::Close)] {
+            d.window_cmds.clear();
+            d.click(at);
+            assert_eq!(d.window_cmds, vec![want]);
+        }
+        let pill = d
+            .text_rects("First")
+            .into_iter()
+            .find(|r| r.top() < crate::workspaces::BAR_H)
+            .unwrap();
+        let empty = pos2(pill.right() + 200.0, y);
+        d.move_to(empty);
+        d.window_cmds.clear();
+        d.drag(empty, empty + vec2(60.0, 40.0));
+        assert!(d.window_cmds.contains(&V::StartDrag), "{:?}", d.window_cmds);
+        // A second on, so egui doesn't count the earlier clicks with these.
+        for _ in 0..60 {
+            d.frame(vec![]);
+        }
+        d.window_cmds.clear();
+        d.click(empty);
+        d.click(empty);
+        assert!(d.window_cmds.contains(&V::Maximized(true)), "{:?}", d.window_cmds);
+        d.window_cmds.clear();
+        d.drag(pill.center(), pill.center() + vec2(5.0, 30.0));
+        assert!(!d.window_cmds.contains(&V::StartDrag), "a pill keeps its drags");
+        // Off: no buttons, and the row moves nothing.
+        d.app.own_titlebar = false;
+        d.frame(vec![]);
+        d.window_cmds.clear();
+        for at in [min, max, close] {
+            d.click(at);
+        }
+        assert!(d.window_cmds.is_empty(), "{:?}", d.window_cmds);
+        d.drag(empty, empty + vec2(60.0, 40.0));
+        assert!(!d.window_cmds.contains(&V::StartDrag));
+    }
+
+    /// The workspace row is the titlebar on macOS: a press on a pill or
+    /// button stays in the app, anywhere else moves the window, and the
+    /// choice holds until release. Decided on every platform (tested here),
+    /// used only on macOS.
+    #[test]
+    fn titlebar_moves_the_window_only_off_the_pills() {
+        let mut d = Driver::new("titlebar-drag");
+        d.app.modal = None;
+        d.app.rename_workspace(0, "First");
+        d.frame(vec![]);
+        let pill = d
+            .text_rects("First")
+            .into_iter()
+            .find(|r| r.top() < crate::workspaces::BAR_H)
+            .unwrap();
+        let empty = pos2(pill.right() + 100.0, pill.center().y);
+        d.move_to(empty);
+        assert!(d.app.titlebar_drag, "empty row moves the window");
+        d.move_to(pill.center());
+        assert!(!d.app.titlebar_drag, "a pill takes its own drags");
+        let right = pos2(d.screen.x - 20.0, pill.center().y);
+        d.move_to(right);
+        assert!(d.app.titlebar_drag, "the right end is empty on macOS");
+        d.app.own_titlebar = true;
+        d.move_to(right + vec2(1.0, 0.0));
+        assert!(!d.app.titlebar_drag, "our window buttons take their own presses");
+        d.app.own_titlebar = false;
+        d.move_to(pos2(2.0, pill.center().y));
+        assert!(d.app.titlebar_drag, "the margin moves the window");
+        // A pill dragged across a gap still reorders.
+        d.move_to(pill.center());
+        d.frame(vec![Driver::button(pill.center(), true)]);
+        d.frame(vec![Event::PointerMoved(empty)]);
+        assert!(!d.app.titlebar_drag);
+        d.frame(vec![Driver::button(empty, false)]);
+        d.frame(vec![]);
+        assert!(d.app.titlebar_drag);
+        // A window drag over a pill still moves the window.
+        d.frame(vec![Driver::button(empty, true)]);
+        d.frame(vec![Event::PointerMoved(pill.center())]);
+        assert!(d.app.titlebar_drag);
+        d.frame(vec![Driver::button(pill.center(), false)]);
+        d.frame(vec![]);
+        assert!(!d.app.titlebar_drag);
+        // With the row full of pills, the margin still moves the window.
+        for _ in 0..40 {
+            d.app.new_workspace();
+        }
+        // (Each opens symbol search: over the row, it takes the presses.)
+        d.frame(vec![]);
+        d.move_to(pos2(2.0, pill.center().y));
+        assert!(!d.app.titlebar_drag);
+        d.app.modal = None;
+        d.frame(vec![]);
+        d.move_to(pos2(2.0, pill.center().y));
+        assert!(d.app.titlebar_drag);
+        assert_eq!(d.app.panics, 0);
+    }
+
     /// Ten or more workspaces must stay smooth: only the shown one draws or
     /// streams. Opt-in, with an export to load (`OPENTERN_PERF_IMPORT=<file>`):
     /// its layouts, indices and scripts go into a scratch folder (never alerts,
@@ -3621,4 +4369,32 @@ mod formula_tests {
     }
 
     const STRATEGY: &str = "//@version=6\nstrategy(\"EMA Cross\", overlay=true)\nf = ta.ema(close, input.int(9, \"Fast\"))\ns = ta.ema(close, input.int(21, \"Slow\"))\nif ta.crossover(f, s)\n    strategy.entry(\"Long\", strategy.long)\nif ta.crossunder(f, s)\n    strategy.entry(\"Short\", strategy.short)\n";
+}
+
+#[cfg(test)]
+mod hidden {
+    use super::Driver;
+    use std::time::{Duration, Instant};
+
+    /// While the window is minimized eframe draws nothing and runs only the
+    /// logic pass: prices still reach the chart (and alerts see them), so
+    /// nothing piles up for the window's return.
+    #[test]
+    fn prices_keep_coming_with_only_the_logic_pass() {
+        let mut d = Driver::new("hidden-logic");
+        for _ in 0..3 {
+            d.frame(vec![]);
+        }
+        let ctx = d.ctx.clone();
+        let before = d.app.chart.moved_ago();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            d.app.run_logic(&ctx);
+            if d.app.chart.moved_ago() < before {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no price arrived without frames");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

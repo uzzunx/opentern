@@ -2,6 +2,65 @@
 
 Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current: update it in the same commit as the code.
 
+## Canvas margins (Dec 2026)
+
+Chart settings' Canvas tab saves three margins in `ChartStyle`. Autoscale
+uses the top and bottom percentages of pane height (10 and 8 by default),
+with extra space for script labels. The right margin counts empty bar slots
+after the latest bar (10 by default). Its editor allows up to the number
+that fits at the current zoom while leaving room for two bars. Layouts and
+chart templates carry the settings (PR #65).
+
+**Empty future (Dec 2026):** the view scrolls to `Chart::max_right`: about
+`FUTURE_DAYS` (730) of empty bar slots past the newest bar, or almost a
+screen if that's more. `Chart::slot_time` gives a slot's time there (by the
+interval; months by the calendar), for the time axis (`scale::time_ticks_by`)
+and the crosshair; drawings place points there by the interval too
+(`drawing_ui::geo`). With no candle on screen (`first >= n`) autoscale keeps
+each pane's last range with candles (`ChartUi::held_ranges`, per symbol and
+interval) instead of fitting nothing.
+
+## macOS workspace titlebar (PR #49, Dec 2026)
+
+The main window has a full-size content view and a transparent titlebar with
+no title, so the workspace row sits in it beside the window buttons (room for
+them: `workspaces::traffic_lights_room`, 80 of the system's points while
+windowed whatever egui's zoom, none in fullscreen). Chart windows keep normal
+decorations.
+AppKit moves the window on any press in the titlebar, even over our widgets,
+and decides before egui sees it. So `App::titlebar_drag` says whether a press
+there may move the window: yes, except over a pill, the rename field, "+", the
+buttons at the right, or a menu or dialog over the row. It's decided before a
+press and kept until release (a pill dragged across a gap still reorders), on
+every platform (`titlebar_moves_the_window_only_off_the_pills`), and handed to
+`NSWindow.isMovable` on macOS only when it changes (`main::set_window_movable`,
+objc2). The default is movable, so onboarding (no workspace row) and a row full
+of pills can still be dragged by the margins.
+
+## Our own title bar on Windows and Linux (issue #63, Dec 2026)
+
+The maintainer picked mockup "B" (rounded buttons like the toolbar's): the main
+window has no decorations (`main.rs`), and the workspace row is the title bar
+(`titlebar.rs`). At its far right: minimize, maximize (restore
+while maximized; a tiled Hyprland window counts as maximized) and close, each over the top bar's full screen, snapshot and Settings
+(`w::bar_icon_toggle`, the size of `w::bar_square`: 30 wide, 2 apart; both bars keep 8 points at the right, so
+Settings also sits over the right rail; the maintainer asked for the columns).
+Their glyphs are drawn, not Phosphor's (`titlebar::close_glyph` etc.): round
+line ends and corners, as the maintainer asked ("softer edges"; the font's
+×, – and boxes ended square at that size);
+none in fullscreen. The row's empty part moves the window
+(`ViewportCommand::StartDrag`) and a double-click maximizes; this reads the
+pointer, not a widget (the pills' scroll area takes drags), gated by the same
+`App::titlebar_drag` as macOS. The window's edges (5 points) resize it
+(`BeginResize`), except maximized or fullscreen. **Settings → General → Window
+→ "Use the system's title bar"** switches back at once (`Decorations`); it's per
+computer (a flag file in `opentern_core::config_dir()`, like the Python notice),
+not the workspace, so Export and import doesn't carry a tiling desktop's choice
+to a Windows laptop. Off in tests (`App::own_titlebar`;
+`our_title_bar_moves_maximizes_and_closes_the_window`). Window texts use
+`trc("window", ..)`: "Maximize" was the Strategy Lab's ("maximize a target").
+Not checked on Windows yet (resize from the edges, Snap, the shadow).
+
 ## Phase 4 (done): drawings, layouts, watchlists
 - 27 tools in TradingView's groups (lines, Fib/Gann, patterns, forecasting/measure,
   shapes, text, icons) with flyouts that remember the last tool; anchored by time and
@@ -160,6 +219,20 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
 - The price pane's legend ends in a faint caret button (`legend_toggle`) that
   folds its indicator and compare rows away (`Chart::legend_collapsed`, saved
   in `ChartState`); the symbol's row stays. Lower panes don't fold.
+- **Narrow panes** (PR #57, reworked): the symbol's row is measured, never
+  cut. After the title come groups of cells (funding; O H L C; change and
+  volume), placed by `title_block` one step at a time: beside the title
+  (the values only all together), then under it from the legend's left
+  edge, like the rows below (whole groups to a row), then two columns shared by every group
+  (O H / L C / change and volume line up), then one cell to a row. A
+  title with no room loses its exchange. Indicator values do the same
+  (`study_values`): beside the name while they all fit, else together
+  under it; the row's hover and backing cover them, so rows below follow.
+  With a logo, every row's text under it starts `LOGO_TEXT_INSET` (4 px)
+  in, so first letters sit under the logo's middle; a compare row's smaller
+  logo shares that middle; backings and hover keep the left edge.
+  The O H L C letters are `trc("ohlc", …)` (Chinese 开= 高= 低= 收=; the
+  rest keep the letters, as TradingView does).
 - A pane's legend is clipped to its pane and shows the rows that fit; the
   last becomes "N more" (names in its tooltip; a click opens the Object
   tree). There's no cap on indicators (TradingView caps them by plan).
@@ -189,9 +262,11 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
   chart's symbol, interval and indicators), Ctrl+W (never the last), Ctrl+Shift+T
   (the last 10 closed, this run only). A new workspace is a blank chart
   (`Symbol::bare("")`: `open_chart` loads nothing, no legend or watermark, a "Pick a
-  symbol" empty state) with symbol search open. The row also holds the app's buttons
-  (`shell::app_buttons`: overview, grid, layout menu, full screen, snapshot,
-  Settings), laid out first at its right; `TOP_H` went 44 → 36. Charts keep their
+  symbol" empty state) with symbol search open. The app's buttons
+  (`shell::app_buttons`: overview, multi-chart view, layout menu, full screen,
+  snapshot, Settings) sat at the row's right until Dec 2026; they're back at
+  the top bar's right (the maintainer's call, so the row is a title bar with
+  only tabs and the window's buttons). `TOP_H` went 44 → 36. Charts keep their
   scroll and zoom: `ChartState::view` (`SavedView { bar_w, right_time }`, none time
   = following) goes into `Chart::pending_view` and is put back on the first bars
   (`replace_bars`); a symbol or interval change drops it. A blank chart shows only a "Pick a
@@ -313,6 +388,22 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
   button. The drawing toolbar slides like the side and bottom panels.
 - Symbol search only scrolls to the selection on arrow keys (it used to pin the
   list every frame, so the wheel couldn't scroll).
+- **Search filters** (issue #48, Dec 2026, as TradingView's): beside the kind tabs,
+  two dropdowns, the exchanges (`symbol::VENUES`, those of the tab; grouped by
+  kind under All; none for Indices and Futures; checkboxes, several at once; the
+  menu stays open) and, for All and Crypto, the type (Spot, Perpetual). The
+  dropdowns always look the same (the maintainer: "the filter columns stay the
+  same"); what's picked shows as tags in a row under the tabs, each with a × (the
+  pointing hand over it), "Clear all" for two or more. The tags take their height
+  from the list, so the dialog keeps its size. The dropdowns have fixed widths so
+  nothing shifts, and drop under the tabs when the row is too narrow (long
+  translations). `opentern_core::SearchFilter` goes with each
+  `Request::Search`: the worker filters before it keeps the top 60, asks Yahoo
+  only when the filter allows stocks/funds/pairs, and lists the exchanges'
+  symbols for an empty query (`browse`). A typed `OKX:` prefix wins over the
+  picked exchanges; B3's and IBKR's own lookups run when they're the only one. The filter is kept (`search_filter` value) for
+  every search, across runs; an exchange or type that doesn't fit a new tab is
+  dropped (`symbol::fit`). With nothing found and a filter on, "Clear filters".
 - Quieter controls (`theme::visuals`): fields a shade under their surface, a soft
   focus ring (`selection.stroke` at 60%), neutral hover instead of an accent
   outline, deeper popup shadow, 32 px menu rows.
@@ -391,9 +482,13 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
   default dark theme; Opentern Dark is gone (`by_name` maps it). Opentern
   Light is white and sage with #07834A. Primary buttons draw white text on
   the accent whatever `on_accent` says.
-- **Prices**: a quote moves into the chart's forming bar
-  (`Chart::take_quote`), and symbols on a chart show the chart's price in the
-  watchlist; not in demo (each demo timeframe is its own path).
+- **Prices**: a symbol on a live chart has one price, the chart's
+  (`App::chart_price`): the watchlist, the overview, paper trading and
+  alerts all use it, and its quotes are ignored; not in demo (each demo
+  timeframe is its own path). Quotes used to move the chart's forming bar
+  (`take_quote`, removed Dec 2026): the chart's own feed is never behind
+  the quote feed, and a late quote moved the chart back and fired a
+  one-shot alert (issue #46).
 - **Bottom panel** height is clamped to the window (`panel_max_h`, chart keeps
   180 px).
 - Gotchas: `ui.set_opacity` replaces the parent's opacity (a child faded
@@ -412,6 +507,14 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
   old symbol arrays load), `Watchlist::symbols()`; title button with a menu
   (rename, add section, new list, delete), switcher circles, drag
   to reorder, sections fold. Still `watch-sections` splits the starter list.
+  A row's menu has Open in new workspace (PR #54); dragging a row onto the
+  workspace row does the same (also from a colour's list, which doesn't
+  reorder). While held, the row's logo and ticker ride on a card under the
+  pointer (`drag_chip`, ringed in the accent over the workspace row), and the
+  row shows the new pill at its end (`Workspaces::incoming`, set by the
+  watchlist with its pass number, since the row is drawn first;
+  `Workspaces::bar` is the drop zone). Stills `watch-drag` and
+  `watch-drag:bar`.
 - Hotlists: `HotMarket::India` = NIFTY 50 via Yahoo spark (20 symbols a
   request), gainers and losers only (no volume), fetched only while open.
 - Update button: a ring fills with the download, then a restart icon. Still
@@ -435,6 +538,25 @@ What's new reopens it. Still: `whatsnew`.
 - `.gitattributes` forces LF checkouts: Windows runners check out CRLF, and
   `include_str!`'d `.logo` files then failed to parse (no symbol logos).
   `logos::render` also strips `\r` now.
+- **Startup flash** (`win.rs`, from pull request #55): winit shows a window built
+  maximized before it hides it, so `main` drops `maximized:true` from eframe's
+  `app.ron` (main workspace only) and `logic` keeps the window DWM-cloaked until
+  its first frame is up, maximizes it, then uncloaks. A 3 s timer uncloaks it
+  whatever happens; never remove that net. Drop all of it once eframe creates
+  windows hidden and shows them after their first frame.
+- **Fullscreen from maximized** (issue #72, our title bar only): winit keeps
+  the window maximized when it goes fullscreen, and its `WM_NCCALCSIZE` fits a
+  maximized window without a frame to the work area, so the interface stopped
+  short of the taskbar's strip. `titlebar::toggle_fullscreen` (Shift F and the
+  button) goes through `win::fullscreen`: un-maximize, fullscreen, and maximize
+  again on the way out, cloaked until a pass has drawn the new size
+  (`settle_fullscreen`, 0.5 s at most, a 1 s timer net). Skipped when the
+  maximized window already fills the screen (auto-hidden taskbar).
+- **Chart windows' builder** (issue #74): built from where the window opened
+  only (`ChartWindow::opened`). egui re-sends position and size whenever the
+  builder changes, and winit un-maximizes a window it moves, so feeding the live
+  rect back made a maximized window un-restorable. The layout saves the normal
+  rect plus `maximized` (`windows::kept`).
 
 ## Motion (Nov 2026)
 - **Popups** (`popups.rs`): an end-of-pass hook fades and grows every Foreground/Tooltip
@@ -478,7 +600,10 @@ What's new reopens it. Still: `whatsnew`.
   cross or Esc. The left toolbar's pencil ("Stay in drawing mode", after the
   magnet) is the same switch as Settings → Drawings → After drawing
   (`App::set_after_drawing`): TradingView has it there and people expect it (the
-  maintainer, 30 Nov 2026, bringing it back). Zoom is always one go.
+  maintainer, 30 Nov 2026, bringing it back). Zoom and Measure are always one
+  go (a done measure stays until the next click). They're in no toolbar group
+  (`Tool::group` is None): counted as Cursors' they took the cross's slot
+  (issue #63); `App::group_tool` ignores such saved picks.
 - Both floating bars ask `App::charts_on_screen` before drawing.
 - Menu rows (`widgets::menu_row_tinted`) lay out the hint first and shorten the label
   with "…" to fit; `menu_row_width` sizes a menu to its rows (the tool flyouts do).
@@ -505,6 +630,18 @@ What's new reopens it. Still: `whatsnew`.
   "!" whose tooltip names the other; pressing them runs the one the user set
   (`Keymap::action`). Rows have no gaps (lines sit midway); their rule stops at a
   gutter on the right holding the pencil and, once changed, a reset.
+- **Held keys while drawing** (Dec 2026, issue #80, as on TradingView): `keys::Hold`
+  (`Magnet`, "Hold for magnet", default Ctrl/Cmd; `Straight`, default Shift), each a single modifier
+  (`keys::Mod`) kept with the chords as `hold:magnet` / `hold:straight`. The sheet lists
+  them under Drawing tools as `Action::Hold` rows (never chords; a pencil waits for one
+  modifier alone; Delete takes it off; two on one key get the "!"). `shell.rs` folds
+  them into `drawing_ui::Tools`: `magnet` is the toolbar's switch flipped while its key
+  is held (so input markers get it too); `straight` locks a line's point to a step of
+  45° on screen from its neighbour (`Tool::straight_from`; flat keeps the price,
+  upright the time) while placing or dragging a point, and a whole drawing being moved
+  to straight across or up and down from where the drag began. Shift-drag on a drawing
+  then moves it; on an empty spot it still measures. `Action::Magnet` toggles the
+  magnet (no default key, as on TradingView).
 
 ## Date picker (Dec 2026)
 `widgets::date_picker(ui, t, id, value) -> Option<Date>`: a calendar button that opens a
@@ -517,7 +654,9 @@ the translation extractor stops there. Still: `OPENTERN_STILL=…,calendar`.
 ## Price scale menu (Dec 2026, issue #26)
 Right-click on the main pane's price scale (`Action::ScaleMenu`) opens `App::scale_menu`, framed
 as the chart's right-click menu: checkboxes for Auto, **Scale price chart only**
-(`ChartStyle::price_only`), Log and Percent (the A, L, % buttons), then Scale settings
+(`ChartStyle::price_only`), Log, Percent (the A, L, % buttons) and **Invert scale**
+(`Chart::invert`, Alt I, issue #80: `YMap::invert` flips the main pane's map, so the
+candles, drawings and overlays follow; volume and own scales don't), then Scale settings
 (`ChartSettings::scales`, the Scales tab, which has the same checkbox). Toggles keep it open.
 With `price_only`, autoscale on the main pane skips every study (plots, drawings, labels);
 compared symbols still count; panes below keep fitting their own plots. Turning it on
@@ -533,3 +672,108 @@ means the six defaults only until `intervals_set` is stored (the first star or u
 when they don't fit, starred styles other than the current one go first, then starred
 intervals, then redo, undo, Replay, Alert, templates, Indicators, the bars style group and
 compare, down to the ticker and the interval. Tests read `top-bar-shown` (test builds only).
+
+## Watchlist flags and drawing visibility (Dec 2026, issue #41)
+**Flags** (`watchlists.rs`): `Flag` (TradingView's seven colours, fixed in every
+theme), `App::flags: Vec<Flagged {flag, symbol}>` in the order flagged, saved as the
+`flags` setting (JSON) and carried with Watchlists in export/import (`Lists::flags`
+in `core/src/transfer.rs`, merged by `symbol.id`). One flag per symbol, shown in every
+list: a 14 px zone at the row's left edge (logo and ticker moved 10 px right), the
+filled glyph when set, an outline on hover; a click sets `App::last_flag` or takes it
+off; the row menu has a Flag submenu. Each colour with a symbol is a tab in the switcher
+strip (`flag_tab`; the strip now shows with one list if anything is flagged), opening
+`App::flag_view`. `shown_list()` is what the rows draw: a colour's list has no sections
+or dragging, × and "Remove" take the flag off, + and the symbol search's star flag
+(`add_to_watchlist`, `watching`, `toggle_watch` follow the view), sorting reorders that
+colour's flags, the title menu offers Clear list, and emptying it goes back to the
+watchlist. `pair_replaced` moves flags too.
+
+**Visibility** (`chart/draw.rs`): `Drawing::visible_on: Option<Visibility>` (none = every
+interval, so older drawings need nothing; `or_all()` keeps a full one as none). A
+`Span {on, from, to}` per unit with TradingView's limits (1–59 s/m, 1–24 h, 1–366 D, 1–52 W,
+1–12 M); a range reaching its unit's top takes longer counts (120m is in 1–59 minutes).
+Renko, Kagi and the other bar styles are drawn from the chart's interval and follow it.
+`drawing_ui` skips drawings off on `chart.tf` for painting, hit-testing and box select;
+the Object tree dims them; the agent sees `on_this_interval`. The drawing bar's eye
+(lit when restricted) opens `visibility_panel`: a checkbox and from–to per unit, then
+**Only {tf}**, **{tf} and above**, **All**. The bar lets go of a drawing that's off on the
+chart's interval, unless its panel was opened on this interval (it was just turned off
+there). Templates keep the look only, not visibility.
+
+## Keeping frames light (Dec 2026, after PR #42)
+- Renko, Kagi, Line break and Point & figure rebuild from every bar: a tick
+  only marks `Chart::rebuild_due`, and `settle` rebuilds once per batch (a
+  backlog of 20,000 ticks took ~36 s one by one).
+- Built-ins over `jobs::BUILTIN_BARS` bars or more run their whole history
+  on the study pool like scripts (`jobs::goes_elsewhere`); one
+  `recompute_all` shares one copy of the bars (`Chart::shared`).
+- Lists draw only what's in view: the screener (`show_rows`), the
+  watchlist (rows 30 px; an off-screen one only takes its room and keeps
+  its drop slot) and the agent chat (see `docs/notes/agents.md`).
+- The editor and its minimap colour through `editor::highlight_cached`.
+- Autosave writes the layout only when its JSON changed
+  (`App::saved_layout`: prices and script results bump `Chart::changed`).
+- Timings: `jobs::tests::a_backlog_of_ticks_builds_renko_once`,
+  `builtins_over_long_histories_run_off_the_ui_thread`, and the ignored
+  `long_chat_frame_times` / `long_watchlist_frame_times`.
+
+## Charts in their own windows (Dec 2026)
+`windows.rs`. "Open in new window" (chart menu, layout menu) copies the
+active chart into a new OS window (egui immediate viewport). Its chart is a
+slot after the grid's (`slots[grid_count()..]`, one per `Multi::windows`),
+so routing, scripts, alerts and saving need nothing new; grid code uses
+`grid_count()`, `each_chart`/`chart_count()` include windows. A press in a
+window activates its chart; menus and dialogs show in the viewport they were
+opened from (`Multi::overlay_in`; `App::overlays`), and the window's pass
+runs `shortcuts` and the drawing bar for its chart. Saved in
+`LayoutState::windows` with their outer position and size. Immediate
+viewports are drawn in the root's frame: with the main window minimized
+(Windows, macOS) they wait. `OPENTERN_STILL=window` opens one.
+
+## Red up, green down (Dec 2026, from pull request #60)
+- Settings → General → Up/down colours (`settings.rs::direction_settings`):
+  green up (default) or red up, as in China. `Settings::red_up` (key
+  `red_up`); `App::t()` puts it on the theme.
+- `Theme::up()`/`down()` are price direction (rising/falling, buy/sell,
+  gains/losses); `pos`/`neg` stay status colours (live, errors, delete).
+  `Theme::buy()` is the order book's buy mark (accent, or `up` with red up).
+- Charts flip like a change of theme: `ChartStyle::follow_theme` keys colours
+  by `Theme::look()` (the name, plus " (red up)"), so each way keeps its own
+  custom bars and charts saved before stay green up. Volume follows the bars.
+  Script, indicator and drawing colours never change.
+
+## Trading sessions and Move to (issue #69, Dec 2026)
+
+**Sessions** (`sessions.rs`): the Calendar's first view (`CalTab::Sessions`,
+the default). A 24-hour dial (midnight on top, the chart's time zone) with a
+ring per forex session and market picked, bright while open (rings close up
+and thin past three so the innermost stays clear of the time; markets'
+colours are `market_color`); then a row per forex session and per market
+the Calendar follows. One picker: the Calendar's market menu lists the
+forex sessions first on the Sessions tab only (settings key `calendar_fx`,
+all three until picked; `FxSession::key`), and the label starts "Forex"
+there. Each row: flag, hours (a day name when not today),
+the time left with a bar, or "in …". Forex sessions are
+`opentern_series::builtins::FX_SESSIONS` (local hours, Monday to Friday, so
+daylight saving moves them; the Forex Sessions built-in shades the same
+table). Markets come from `opentern_core::calendar::state`/`session_times`,
+so holidays, early closes and lunch breaks count. Rows are worked out once a
+minute (`side.sessions`). "Show in the status bar" (settings key
+`session_chips`, off by default) puts a chip per open session beside the
+bottom bar's clock (else the next to open; London's forex session and its
+exchange share one chip); chips stop while the date ranges would lose their
+340 points; a click opens the view. Times read like the Calendar's
+countdowns ("2 h 37 min"): the catalog skips a bare "{m}m".
+
+**Move to** (the ⋯ menu, `Chart::moves`/`move_study`): the pane above (the
+main chart from the first pane), the pane below, a new pane above or below
+(not offered when the indicator is alone in its pane). Any placement can sit
+in any pane: an overlay in a pane uses that pane's scale; volume
+(`Placement::Bottom`) in a pane stands on zero; a pane indicator on the
+price chart gets its own full-height scale (`own_study_ymap`), stays off the
+price scale's fit and labels. `SavedStudy.pane` carries it; a pane study on
+the main chart also saves `main: true` (scripts restored through
+`pine_host`/`scripting` apply it with `set_pane`). The menu is an
+`egui::Popup` of kind Menu: under a plain `Area` egui's nested menu closed
+as the pointer entered it.
+

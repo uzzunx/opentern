@@ -5,13 +5,13 @@
 
 mod collections;
 mod draw;
-pub(crate) use draw::OMITTED_MASK;
+pub(crate) use draw::{OMITTED_MASK, POINTS_LAID_OUT, point_names};
 mod security;
 mod strategy;
 mod ta;
 
 pub(crate) use security::{Contexts, approx_ms, security};
-pub(crate) use ta::{Ta, replay};
+pub(crate) use ta::{Ta, again, replay};
 
 use crate::run::G;
 use crate::value::{self, V};
@@ -219,23 +219,30 @@ impl NativeMethods {
         }
     }
 
+    /// No built-in family has a method by this name.
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+
     pub fn for_family(&self, family: &str) -> Option<&'static NatDef> {
         self.defs.iter().find(|(key, _)| *key == family).map(|(_, def)| *def)
     }
 }
 
-/// Every built-in name (for the editor's completions).
-#[allow(dead_code)]
-pub fn names() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = core_defs()
+/// Every built-in function and variable, for the editor's completions:
+/// its name, its parameters, and whether it reads without brackets
+/// (`barstate.islast`, `ta.tr`).
+pub fn signatures() -> Vec<(&'static str, &'static [&'static str], bool)> {
+    let mut v: Vec<_> = core_defs()
         .into_iter()
         .chain(ta::defs())
         .chain(strategy::defs())
         .chain(collections::defs())
         .chain(draw::defs())
-        .map(|d| d.name)
+        .map(|d| (d.name, d.params, d.var))
         .collect();
-    v.sort_unstable();
+    v.sort_unstable_by_key(|d| d.0);
+    v.dedup_by_key(|d| d.0);
     v
 }
 

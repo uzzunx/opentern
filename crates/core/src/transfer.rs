@@ -175,6 +175,9 @@ struct Lists {
     /// The name of the one in use.
     active: Option<String>,
     rows: Vec<Row>,
+    /// Watchlists: the flagged symbols (the app's `flags` setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flags: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -321,14 +324,19 @@ fn lists(conn: &Connection, table: &str, active_key: &str) -> Result<Lists> {
     let active = value(conn, active_key)?
         .and_then(|v| v.parse::<i64>().ok())
         .and_then(|id| rows.iter().find(|r| r.id == id).map(|r| r.name.clone()));
-    Ok(Lists { active, rows })
+    Ok(Lists {
+        active,
+        rows,
+        flags: None,
+    })
 }
 
 /// An item's JSON and how many things it holds.
 fn gather(conn: &Connection, dir: &Path, item: Item) -> Result<(String, usize)> {
     Ok(match item {
         Item::Watchlists => {
-            let l = lists(conn, "watchlists", "watchlist_id")?;
+            let mut l = lists(conn, "watchlists", "watchlist_id")?;
+            l.flags = value(conn, FLAGS)?;
             let n = l.rows.len();
             (serde_json::to_string(&l)?, n)
         }
@@ -806,6 +814,37 @@ fn apply_lists(tx: &Transaction, table: &str, active_key: &str, lists: Lists, mo
     if let Some(id) = active_id {
         upsert_setting(tx, active_key, &id.to_string())?;
     }
+    if table == "watchlists" {
+        apply_flags(tx, lists.flags.as_deref(), mode)?;
+    }
+    Ok(())
+}
+
+/// The setting the app keeps flagged symbols in: `[{flag, symbol}]`.
+const FLAGS: &str = "flags";
+
+/// Flags: replaced by the file's, or merged by symbol (the file's flag
+/// wins, new ones go on the end).
+fn apply_flags(tx: &Transaction, incoming: Option<&str>, mode: Mode) -> Result<()> {
+    let parse = |s: &str| serde_json::from_str::<Vec<serde_json::Value>>(s).unwrap_or_default();
+    let incoming = incoming.map(parse).unwrap_or_default();
+    let mut flags = match mode {
+        Mode::Replace => Vec::new(),
+        Mode::Merge => value(tx, FLAGS)?.as_deref().map(parse).unwrap_or_default(),
+    };
+    let id = |v: &serde_json::Value| v.pointer("/symbol/id").and_then(|x| x.as_str()).map(str::to_string);
+    for v in incoming {
+        let Some(key) = id(&v) else { continue };
+        match flags.iter_mut().find(|f| id(f).as_deref() == Some(key.as_str())) {
+            Some(slot) => *slot = v,
+            None => flags.push(v),
+        }
+    }
+    if flags.is_empty() {
+        tx.execute("DELETE FROM settings WHERE key = ?1", params![FLAGS])?;
+    } else {
+        upsert_setting(tx, FLAGS, &serde_json::to_string(&flags)?)?;
+    }
     Ok(())
 }
 
@@ -1088,6 +1127,13 @@ pub fn outgoing_file(dir: &Path) -> PathBuf {
     import_dir(dir).join("outgoing.opentern")
 }
 
+/// Where a file from a nearby device lands. Not one of the page's working
+/// files: it arrives while the app runs, whatever page is open, and goes
+/// when it's declined, imported or the app next starts.
+pub fn nearby_file(dir: &Path) -> PathBuf {
+    import_dir(dir).join("nearby.opentern")
+}
+
 /// Removes the working copies of a file being sent or received. An import
 /// waiting for the next start is kept.
 pub fn remove_working_files(dir: &Path) {
@@ -1122,6 +1168,124 @@ pub fn daily_backup(dir: &Path) -> Result<Option<PathBuf>> {
 
 /// How many daily backups are kept.
 const KEEP_DAILY: usize = 7;
+
+// ------------------------------------------------------------ routine backups
+
+/// How often the routine backup runs (Settings → Export and import →
+/// Backup).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Every {
+    #[default]
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl Every {
+    pub const ALL: [Every; 3] = [Every::Daily, Every::Weekly, Every::Monthly];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Every::Daily => "daily",
+            Every::Weekly => "weekly",
+            Every::Monthly => "monthly",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Every {
+        Every::ALL.into_iter().find(|e| e.key() == s).unwrap_or_default()
+    }
+
+    /// Whether a backup made on `last` is old enough for another `today`.
+    pub fn due(self, last: jiff::civil::Date, today: jiff::civil::Date) -> bool {
+        let next = match self {
+            Every::Daily => last.checked_add(jiff::Span::new().days(1)),
+            Every::Weekly => last.checked_add(jiff::Span::new().weeks(1)),
+            Every::Monthly => last.checked_add(jiff::Span::new().months(1)),
+        };
+        next.is_ok_and(|n| today >= n)
+    }
+}
+
+/// How many of a computer's routine backups a folder keeps.
+pub const KEEP_ROUTINE: usize = 7;
+
+/// The start of a computer's routine backups' names: its name, so two
+/// computers can share a folder without overwriting each other's.
+fn routine_prefix(device: &str) -> String {
+    let mut name: String = device
+        .trim()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '-' })
+        .take(40)
+        .collect();
+    name = name.trim_matches('-').to_string();
+    if name.is_empty() {
+        name = "backup".into();
+    }
+    format!("opentern-{name}-")
+}
+
+/// This computer's routine backups in `folder`, oldest first, by the date
+/// in their names.
+fn routine_files(folder: &Path, device: &str) -> Vec<(jiff::civil::Date, PathBuf)> {
+    let prefix = routine_prefix(device);
+    let suffix = format!(".{EXTENSION}");
+    let mut out: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let day = name.strip_prefix(&prefix)?.strip_suffix(&suffix)?;
+            // Exactly a date, so "opentern-pc-" never takes "opentern-pc-2-…".
+            if day.len() != 10 {
+                return None;
+            }
+            Some((day.parse::<jiff::civil::Date>().ok()?, e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The day of this computer's latest routine backup in `folder`.
+pub fn last_routine(folder: &Path, device: &str) -> Option<jiff::civil::Date> {
+    routine_files(folder, device).last().map(|(d, _)| *d)
+}
+
+/// The routine backup into `folder` (one the user picked, often one a cloud
+/// drive syncs), when one is `every` due on `today`: everything, as the daily
+/// backup, named after this computer and the day. The latest
+/// [`KEEP_ROUTINE`] of this computer's stay; nobody else's files are
+/// touched. A folder that isn't there (a drive unplugged) is an error, never
+/// made again. Returns the latest backup's day either way.
+pub fn routine_backup(
+    dir: &Path,
+    folder: &Path,
+    every: Every,
+    device: &str,
+    today: jiff::civil::Date,
+) -> Result<Option<jiff::civil::Date>> {
+    if !folder.is_dir() {
+        return Err(Error::Msg(format!(
+            "The backup folder isn't there: {}",
+            folder.display()
+        )));
+    }
+    let last = last_routine(folder, device);
+    if last.is_some_and(|l| !every.due(l, today)) || !dir.join("opentern.db").exists() {
+        return Ok(last);
+    }
+    let path = folder.join(format!("{}{today}.{EXTENSION}", routine_prefix(device)));
+    export(dir, &Item::ALL, &path)?;
+    let old = routine_files(folder, device);
+    let extra = old.len().saturating_sub(KEEP_ROUTINE);
+    for (_, p) in old.into_iter().take(extra) {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(Some(today))
+}
 
 fn backup_named(dir: &Path, prefix: &str, stamp: &str, keep: usize) -> Result<PathBuf> {
     let backups = dir.join("backups");
@@ -1237,6 +1401,7 @@ mod tests {
         // Machine-specific, and not ours to move.
         s.set_value("snapshots_dir", "/somewhere/else").unwrap();
         s.set_value("alerts_at_login", "on").unwrap();
+        s.set_value("open_at_login", "on").unwrap();
         let scripts = dir.join("scripts");
         std::fs::create_dir_all(scripts.join("sub")).unwrap();
         std::fs::write(scripts.join("rsi.pine"), "plot(close)").unwrap();
@@ -1271,6 +1436,69 @@ mod tests {
         left.sort();
         assert_eq!(left.len(), KEEP_DAILY);
         assert_eq!(left[0], format!("daily-2020-01-04.{EXTENSION}"));
+    }
+
+    #[test]
+    fn routine_backups_come_when_due_and_keep_a_week() {
+        use jiff::civil::date;
+        let d = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let f = folder.path();
+        let gone = d.path().join("unplugged");
+        assert!(routine_backup(d.path(), &gone, Every::Daily, "pc", date(2026, 12, 9)).is_err());
+        assert!(!gone.exists(), "a missing folder isn't made");
+        seeded(d.path());
+        let day = date(2026, 12, 9);
+        assert_eq!(
+            routine_backup(d.path(), f, Every::Weekly, "My PC.local", day).unwrap(),
+            Some(day)
+        );
+        let made = f.join(format!("opentern-My-PC-local-2026-12-09.{EXTENSION}"));
+        verify(&made).unwrap();
+        // Not due again until a week later.
+        let modified = std::fs::metadata(&made).unwrap().modified().unwrap();
+        assert_eq!(
+            routine_backup(d.path(), f, Every::Weekly, "My PC.local", date(2026, 12, 15)).unwrap(),
+            Some(day)
+        );
+        assert_eq!(std::fs::metadata(&made).unwrap().modified().unwrap(), modified);
+        assert_eq!(
+            routine_backup(d.path(), f, Every::Weekly, "My PC.local", date(2026, 12, 16)).unwrap(),
+            Some(date(2026, 12, 16))
+        );
+        // Another computer's files, and other files, are left alone; this
+        // one's keep the latest few.
+        let other = f.join(format!("opentern-Laptop-2020-01-01.{EXTENSION}"));
+        let longer = f.join(format!("opentern-My-PC-local-2-2020-01-01.{EXTENSION}"));
+        for p in [&other, &longer] {
+            std::fs::copy(&made, p).unwrap();
+        }
+        for day in 1..=9 {
+            std::fs::copy(
+                &made,
+                f.join(format!("opentern-My-PC-local-2020-01-{day:02}.{EXTENSION}")),
+            )
+            .unwrap();
+        }
+        routine_backup(d.path(), f, Every::Daily, "My PC.local", date(2026, 12, 17)).unwrap();
+        let mine = routine_files(f, "My PC.local");
+        assert_eq!(mine.len(), KEEP_ROUTINE);
+        assert_eq!(mine.last().unwrap().0, date(2026, 12, 17));
+        assert!(other.exists() && longer.exists());
+    }
+
+    #[test]
+    fn every_is_due_after_a_day_a_week_or_a_month() {
+        use jiff::civil::date;
+        let last = date(2026, 1, 31);
+        assert!(!Every::Daily.due(last, last));
+        assert!(Every::Daily.due(last, date(2026, 2, 1)));
+        assert!(!Every::Weekly.due(last, date(2026, 2, 6)));
+        assert!(Every::Weekly.due(last, date(2026, 2, 7)));
+        assert!(!Every::Monthly.due(last, date(2026, 2, 27)));
+        assert!(Every::Monthly.due(last, date(2026, 2, 28)));
+        assert_eq!(Every::from_key("weekly"), Every::Weekly);
+        assert_eq!(Every::from_key("nonsense"), Every::Daily);
     }
 
     /// A damaged or hostile `.opentern` file: inspecting it and importing it
@@ -1451,6 +1679,7 @@ mod tests {
         // Machine-specific settings stay behind.
         assert_eq!(s.value("snapshots_dir"), None);
         assert_eq!(s.value("alerts_at_login"), None);
+        assert_eq!(s.value("open_at_login"), None);
     }
 
     #[test]
@@ -1472,6 +1701,52 @@ mod tests {
         assert!(s.layouts().is_empty());
         assert_eq!(s.value("paper_accounts"), None);
         assert!(!to.path().join("scripts/rsi.pine").exists());
+    }
+
+    /// Flagged symbols go with the watchlists: merged by symbol (the
+    /// file's colour wins), or replaced.
+    #[test]
+    fn flags_travel_with_the_watchlists() {
+        let (from, to, tmp) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let flag = |colour: &str, id: &str| format!(r#"{{"flag":"{colour}","symbol":{{"id":"{id}"}}}}"#);
+        let flags = |dir: &Path| -> Vec<(String, String)> {
+            let v: Vec<serde_json::Value> =
+                serde_json::from_str(&Store::open(dir).unwrap().value("flags").unwrap_or("[]".into())).unwrap();
+            v.iter()
+                .map(|f| {
+                    (
+                        f["flag"].as_str().unwrap().to_string(),
+                        f["symbol"]["id"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+        seeded(from.path());
+        Store::open(from.path())
+            .unwrap()
+            .set_value("flags", &format!("[{},{}]", flag("Red", "A"), flag("Blue", "B")))
+            .unwrap();
+        Store::open(to.path())
+            .unwrap()
+            .set_value("flags", &format!("[{},{}]", flag("Green", "B"), flag("Pink", "C")))
+            .unwrap();
+        let f = file_in(tmp.path());
+        export(from.path(), &[Item::Watchlists], &f).unwrap();
+        apply(to.path(), &f, &[Item::Watchlists], Mode::Merge).unwrap();
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            flags(to.path()),
+            [pair("Blue", "B"), pair("Pink", "C"), pair("Red", "A")]
+        );
+        apply(to.path(), &f, &[Item::Watchlists], Mode::Replace).unwrap();
+        assert_eq!(flags(to.path()), [pair("Red", "A"), pair("Blue", "B")]);
+        // Left out of an import, they stay as they are.
+        apply(to.path(), &f, &[Item::Layouts], Mode::Replace).unwrap();
+        assert_eq!(flags(to.path()).len(), 2);
     }
 
     /// The other device has things of its own, some with the same names.

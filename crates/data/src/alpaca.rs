@@ -53,6 +53,14 @@ impl Alpaca {
         )
     }
 
+    /// One cheap request that needs the keys (`check`). Always the IEX
+    /// feed: a free plan can't ask SIP for the latest bar, which says
+    /// nothing about the keys.
+    pub fn check(&self) -> Result<()> {
+        self.get(&format!("{REST}/v2/stocks/bars/latest?symbols=SPY&feed=iex"))
+            .map(|_| ())
+    }
+
     /// One request; returns bars (oldest first) and the next page token.
     fn bars(&self, sym: &Symbol, tf: Timeframe, query: &str) -> Result<(Vec<Bar>, Option<String>)> {
         let iv = timeframe(tf).ok_or_else(|| Error::Bad(format!("Alpaca has no {} bars", tf.label())))?;
@@ -70,6 +78,60 @@ impl Alpaca {
         bars.sort_by_key(|b| b.time);
         Ok((bars, v["next_page_token"].as_str().map(|s| s.to_string())))
     }
+}
+
+impl Alpaca {
+    /// The newest `n` bars (before `end`, if given). Without EXT, intraday
+    /// pages lose their pre-market and after-hours bars (`bars`), so pages
+    /// are asked for until `n` regular-hours bars are in (issue #52: one
+    /// page used to give well under half the bars asked for, and none at
+    /// all for the stream's first bar outside market hours).
+    fn newest(&self, sym: &Symbol, tf: Timeframe, end: Option<i64>, n: usize) -> Result<Vec<Bar>> {
+        let limit = if tf.is_intraday() && !self.extended {
+            n.saturating_mul(3).clamp(500, 10_000)
+        } else {
+            n.clamp(1, 10_000)
+        };
+        let end = end
+            .map(|e| format!("&end={}", provider::rfc3339(e - 1000)))
+            .unwrap_or_default();
+        gather(n, |token| {
+            let mut q = format!("&start={EPOCH}{end}&sort=desc&limit={limit}");
+            if let Some(t) = token {
+                q += &format!("&page_token={t}");
+            }
+            self.bars(sym, tf, &q)
+        })
+    }
+}
+
+/// At most this many pages for one `newest` (a symbol that hardly trades
+/// in regular hours mustn't page through its whole history).
+const MAX_PAGES: usize = 20;
+
+/// The newest `n` bars (oldest first) from pages fetched newest first:
+/// `fetch` takes the next page's token and returns a page and the token
+/// after it. A page that fails once some bars are in ends the paging with
+/// those bars.
+fn gather(n: usize, mut fetch: impl FnMut(Option<&str>) -> Result<(Vec<Bar>, Option<String>)>) -> Result<Vec<Bar>> {
+    let mut out: Vec<Bar> = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let (page, next) = match fetch(token.as_deref()) {
+            Ok(p) => p,
+            Err(e) if out.is_empty() => return Err(e),
+            Err(_) => break,
+        };
+        out.extend(page);
+        match next {
+            Some(t) if out.len() < n => token = Some(t),
+            _ => break,
+        }
+    }
+    out.sort_by_key(|b| b.time);
+    out.dedup_by_key(|b| b.time);
+    let skip = out.len().saturating_sub(n);
+    Ok(out.split_off(skip))
 }
 
 pub fn timeframe(tf: Timeframe) -> Option<String> {
@@ -102,6 +164,8 @@ pub(crate) fn parse_bars(v: &serde_json::Value, daily: bool, tz: &jiff::tz::Time
                 high: b["h"].as_f64()?,
                 low: b["l"].as_f64()?,
                 close: b["c"].as_f64()?,
+                // Average price × shares: the exact turnover.
+                quote_volume: b["vw"].as_f64().map(|vw| vw * b["v"].as_f64().unwrap_or(0.0)),
                 volume: b["v"].as_f64()?,
             })
         })
@@ -138,8 +202,7 @@ impl Provider for Alpaca {
     }
 
     fn latest(&self, sym: &Symbol, tf: Timeframe, n: usize) -> Result<Vec<Bar>> {
-        let (bars, _) = self.bars(sym, tf, &format!("&start={EPOCH}&sort=desc&limit={}", n.min(10_000)))?;
-        Ok(bars)
+        self.newest(sym, tf, None, n)
     }
 
     fn since(&self, sym: &Symbol, tf: Timeframe, start: i64) -> Result<Vec<Bar>> {
@@ -160,12 +223,7 @@ impl Provider for Alpaca {
     }
 
     fn before(&self, sym: &Symbol, tf: Timeframe, end: i64, n: usize) -> Result<Vec<Bar>> {
-        let q = format!(
-            "&start={EPOCH}&end={}&sort=desc&limit={}",
-            provider::rfc3339(end - 1000),
-            n.min(10_000)
-        );
-        let (mut bars, _) = self.bars(sym, tf, &q)?;
+        let mut bars = self.newest(sym, tf, Some(end), n)?;
         bars.retain(|b| b.time < end);
         Ok(bars)
     }
@@ -173,7 +231,7 @@ impl Provider for Alpaca {
     fn stream(&self, sym: &Symbol, tf: Timeframe, sink: &mut dyn FnMut(Live) -> bool) -> Result<()> {
         let last = self.latest(sym, tf, 1)?.pop();
         let tz = jiff::tz::TimeZone::get(&sym.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
-        let mut builder = BarBuilder::new(tf, tz, last);
+        let mut builder = BarBuilder::new(tf, tz, last).with_turnover();
         let (mut ws, _tcp) = provider::websocket(WS_HOST, 443, &format!("/v2/{}", self.feed()))?;
         let auth = serde_json::json!({"action": "auth", "key": self.key, "secret": self.secret});
         provider::send_text(&mut ws, &auth.to_string())?;
@@ -214,6 +272,40 @@ impl Provider for Alpaca {
 mod tests {
     use super::*;
 
+    /// Pages are asked for until `n` bars are in, newest kept, oldest
+    /// first; a later page failing keeps what came (issue #52).
+    #[test]
+    fn newest_pages_until_enough_bars() {
+        let bar = |t: i64| Bar {
+            time: t,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            quote_volume: None,
+            volume: 1.0,
+        };
+        // Pages of 2 regular-hours bars each (the rest filtered out),
+        // newest first: [9, 8], [7, 6], [5, 4], …
+        let page = |token: Option<&str>| -> Result<(Vec<Bar>, Option<String>)> {
+            let k: i64 = token.map_or(0, |t| t.parse().unwrap());
+            if k > 4 {
+                return Err(Error::Offline);
+            }
+            let top = 9 - 2 * k;
+            Ok((vec![bar(top - 1), bar(top)], Some((k + 1).to_string())))
+        };
+        let times = |v: Vec<Bar>| v.iter().map(|b| b.time).collect::<Vec<_>>();
+        assert_eq!(times(gather(5, page).unwrap()), [5, 6, 7, 8, 9]);
+        assert_eq!(times(gather(1, page).unwrap()), [9]);
+        // Asked for more than there is: everything, then the failure ends it.
+        assert_eq!(times(gather(100, page).unwrap()), (0..10).collect::<Vec<_>>());
+        // A first page that fails is an error.
+        assert!(gather(5, |_| Err(Error::Offline)).is_err());
+        // No more pages: what came.
+        assert_eq!(times(gather(5, |_| Ok((vec![bar(1)], None))).unwrap()), [1]);
+    }
+
     /// Regular hours (EXT off) build hours from 30 minutes, from 09:30;
     /// with EXT, Alpaca's own hours (which start on the clock hour).
     #[test]
@@ -237,6 +329,7 @@ mod tests {
         // Stamped at 00:00 UTC of 2024-01-02.
         assert_eq!(b[0].time, 1_704_153_600_000);
         assert_eq!(b[0].close, 185.64);
+        assert_eq!(b[0].quote_volume, Some(82488674.0));
         let intraday = parse_bars(
             &serde_json::json!({"bars":[{"t":"2024-01-02T14:30:00Z","o":1.0,"h":2.0,"l":0.5,"c":1.5,"v":10.0}]}),
             false,

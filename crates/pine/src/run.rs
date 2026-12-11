@@ -309,6 +309,9 @@ pub(crate) struct G {
     /// chart bar they're read at (from the `Ctx` of the bar being run).
     pub links: opentern_series::study::Links,
     pub link_at: usize,
+    /// The bar being run as it traded, when the chart shows it changed
+    /// (Heikin Ashi; `Ctx::real`).
+    pub real: Option<Bar>,
     /// How many requests are running inside each other (a request whose
     /// prelude or post calls a function holding another one nests them).
     pub sec_nest: usize,
@@ -321,6 +324,9 @@ pub(crate) struct G {
     pub wanted: Vec<(String, Timeframe)>,
     /// The chart symbol's market (for when daily bars really close).
     pub market: Market,
+    /// How many loops the code running is inside: a call there can run
+    /// more than once on a bar.
+    pub loops: u32,
 }
 
 impl G {
@@ -355,11 +361,13 @@ impl G {
             quiet: false,
             links: Vec::new(),
             link_at: 0,
+            real: None,
             sec_nest: 0,
             feeds_read: Vec::new(),
             day: (i64::MIN, 0),
             wanted: Vec::new(),
             market,
+            loops: 0,
         }
     }
 
@@ -375,6 +383,7 @@ impl G {
             high: f64::NAN,
             low: f64::NAN,
             close: f64::NAN,
+            quote_volume: None,
             volume: f64::NAN,
         })
     }
@@ -384,6 +393,38 @@ impl G {
             self.logs.remove(0);
         }
         self.logs.push(s);
+    }
+
+    /// The bar magnifier (`use_bar_magnifier`): the prices historical bar
+    /// `b` went through, from the chart symbol's lower-timeframe bars inside
+    /// it ([`opentern_engine::magnifier_tf`], TradingView's table). The feed
+    /// is asked for like `request.security`'s; until it's in, and for a bar
+    /// it doesn't cover end to end, None: the usual open → high/low → close.
+    fn magnified(&mut self, b: &Bar, higher: bool) -> Option<Vec<f64>> {
+        let br = self.broker.as_ref()?;
+        // History only; a script on a timeframe of its own runs on its own
+        // bars; a Heikin Ashi chart's fills are on its own bars.
+        if !br.props.magnifier || self.forming || higher || (self.real.is_some() && !br.props.standard_ohlc) {
+            return None;
+        }
+        let tf = opentern_engine::magnifier_tf(self.main_tf)?;
+        let symbol = self.env.tickerid.clone();
+        let key = crate::feed_key(&symbol, tf);
+        let feed = self.env.feeds.read().ok().and_then(|m| m.get(&key).cloned());
+        let Some(feed) = feed else {
+            if !self.wanted.iter().any(|(s, t)| *s == symbol && *t == tf) {
+                self.wanted.push((symbol, tf));
+            }
+            return None;
+        };
+        if !self.feeds_read.iter().any(|(s, t)| *s == symbol && *t == tf) {
+            self.feeds_read.push((symbol, tf));
+        }
+        let (from, to) = (self.open_time(b.time), self.close_time(b.time));
+        let covered = feed.first()?.time <= from && feed.last()?.time + tf.millis()? >= to;
+        let a = feed.partition_point(|x| x.time < from);
+        let z = feed.partition_point(|x| x.time < to);
+        (covered && z > a).then(|| Broker::intrabar_path(&feed[a..z]))
     }
 
     /// When the bar stamped `t` really opens. Daily and longer bars are
@@ -830,10 +871,16 @@ impl X<'_> {
             &mut f.st[site as usize]
         };
         // A window whose length is a series.
-        if def.window && vals.len() > def.params.len() {
-            return Ok(natives::replay(def, self.g, &vals, st)?);
-        }
-        sized(natives::call(def, self.g, &vals, st)?)
+        let replay = def.window && vals.len() > def.params.len();
+        // A random number is new on every call, loop or not.
+        let looped = self.g.loops > 0 && site != u16::MAX && def.name != "math.random";
+        let (bar, g) = (self.g.bar_no, &mut *self.g);
+        let mut run = |st: &mut Option<natives::Ta>| match replay {
+            true => natives::replay(def, g, &vals, st),
+            false => natives::call(def, g, &vals, st),
+        };
+        let v = if looped { natives::again(bar, st, run) } else { run(st) }?;
+        if replay { Ok(v) } else { sized(v) }
     }
 
     #[inline(never)]
@@ -858,31 +905,14 @@ impl X<'_> {
     }
 }
 
-/// A method's arguments in parameter order: the receiver, then positional
-/// ones, then named ones in their slots; `None` where nothing was passed.
+/// A method's arguments in parameter order (`args::bind`): the receiver,
+/// then positional ones, then named ones in their slots; `None` where
+/// nothing was passed.
 fn order_args(fname: &str, params: &[&str], vals: Args, names: &[Option<Arc<str>>]) -> R<Vec<Option<V>>> {
-    let mut out: Vec<Option<V>> = vec![None; params.len().max(1)];
     let mut it = vals.into_iter();
-    out[0] = it.next();
-    let mut pos = 1;
-    for (v, n) in it.zip(names) {
-        match n {
-            None => {
-                if pos >= out.len() {
-                    out.push(Some(v));
-                } else {
-                    out[pos] = Some(v);
-                }
-                pos += 1;
-            }
-            Some(n) => match params.iter().position(|p| *p == n.as_ref()) {
-                Some(k) => out[k] = Some(v),
-                None if crate::compile::IGNORED_ARGS.contains(&n.as_ref()) => {}
-                None => return Err(Stop::Err(format!("{fname}() has no argument called \"{n}\"."))),
-            },
-        }
-    }
-    Ok(out)
+    let recv = it.next().map(|v| (None, v));
+    let rest = it.zip(names).map(|(v, n)| (n.as_deref(), v));
+    crate::args::bind(fname, params, recv.into_iter().chain(rest)).map_err(Stop::Err)
 }
 
 impl X<'_> {
@@ -1171,6 +1201,16 @@ impl X<'_> {
     }
 
     fn stmt(&mut self, s: &S, f: &mut Frame, root: Option<&Frame>) -> R<V> {
+        if matches!(s, S::For { .. } | S::ForIn { .. } | S::While { .. }) {
+            self.g.loops += 1;
+            let r = self.step(s, f, root);
+            self.g.loops -= 1;
+            return r;
+        }
+        self.step(s, f, root)
+    }
+
+    fn step(&mut self, s: &S, f: &mut Frame, root: Option<&Frame>) -> R<V> {
         match s {
             S::Let(slot, e) => {
                 let v = self.eval(e, f, root)?;
@@ -1549,9 +1589,6 @@ impl PineStudy {
                 prog.env.mincontract(),
             )));
         }
-        if prog.props.get("use_bar_magnifier").and_then(|v| v.as_bool()) == Some(true) {
-            g.log("Note: this strategy uses use_bar_magnifier. Opentern doesn't simulate the bar magnifier, so results can differ from TradingView's.".into());
-        }
         g.out = OutBuf {
             vals: vec![f64::NAN; prog.plots.len()],
             cols: vec![0; prog.plots.len()],
@@ -1574,6 +1611,41 @@ impl PineStudy {
     /// The runtime error that stopped the script, if any.
     pub fn error(&self) -> Option<&Error> {
         self.error.as_ref()
+    }
+
+    /// The script's top-level variables, (name, line), in the order
+    /// they're written (for the debugger).
+    pub fn variables(&self) -> Vec<(String, usize)> {
+        self.prog.vars.iter().map(|(n, l, _)| (n.clone(), *l)).collect()
+    }
+
+    /// Each top-level variable's value now, as text (in the order of
+    /// [`PineStudy::variables`]); a long one is cut short.
+    pub fn values(&self) -> Vec<String> {
+        const MAX: usize = 120;
+        self.prog
+            .vars
+            .iter()
+            .map(|(_, _, slot)| {
+                let v = self.root.v.get(*slot as usize).cloned().unwrap_or(V::Na);
+                let mut s = match &v {
+                    V::Na => "na".to_string(),
+                    V::Float(f) if f.is_nan() => "na".to_string(),
+                    V::Color(c) => format!("#{:08X}", c),
+                    _ => crate::natives::text_of(&self.g, &v, None),
+                };
+                if s.chars().count() > MAX {
+                    s = format!("{}…", s.chars().take(MAX - 1).collect::<String>());
+                }
+                s
+            })
+            .collect()
+    }
+
+    /// How the chart layers this script's visuals (`behind_chart`,
+    /// `explicit_plot_zorder`).
+    pub fn draw_order(&self) -> &crate::DrawOrder {
+        &self.prog.draw
     }
 
     /// The strategy's broker (orders, trades, equity), for strategies.
@@ -1663,6 +1735,7 @@ impl PineStudy {
                 // Every bar is closed history here.
                 loaded: bars.len() + 1,
                 links: &[],
+                real: None,
             };
             o.values.fill(f64::NAN);
             o.colors.fill(0);
@@ -1809,15 +1882,25 @@ impl PineStudy {
         }
         // A forming bar's later updates resume where the last one left off
         // (`resume_fill_bar`), with or without recalculating on fills.
+        // `fill_orders_on_standard_ohlc` on a Heikin Ashi chart: orders
+        // fill on the bar as it traded; the script still runs on the chart's.
+        let fills = match (&g.broker, g.real) {
+            (Some(br), Some(r)) if br.props.standard_ohlc && r.time == b.time => r,
+            _ => b,
+        };
+        let path = g.magnified(&fills, self.higher.is_some());
         let result = if g
             .broker
             .as_ref()
             .is_some_and(|br| br.props.calc_on_order_fills || br.fill_bar_started())
         {
-            self.fill_bar(index, &b)
+            self.fill_bar(index, &fills, path)
         } else {
             if let Some(br) = &mut g.broker {
-                br.open_bar(index, &b);
+                match path {
+                    Some(path) => br.open_bar_on(index, &fills, &path),
+                    None => br.open_bar(index, &fills),
+                }
             }
             let result = if g.forming && g.broker.as_ref().is_some_and(|br| !br.props.calc_on_every_tick) {
                 Ok(())
@@ -1826,7 +1909,7 @@ impl PineStudy {
             };
             result.map(|()| {
                 if let Some(br) = &mut self.g.broker {
-                    br.close_bar(&b);
+                    br.close_bar(&fills);
                 }
             })
         };
@@ -1863,10 +1946,13 @@ impl PineStudy {
         Ok(())
     }
 
-    fn fill_bar(&mut self, index: usize, bar: &Bar) -> R<()> {
+    fn fill_bar(&mut self, index: usize, bar: &Bar, path: Option<Vec<f64>>) -> R<()> {
         let broker = self.g.broker.as_mut().unwrap();
         if !broker.fill_bar_started() {
-            broker.begin_fill_bar(index, bar);
+            match path {
+                Some(path) => broker.begin_fill_bar_on(index, bar, path),
+                None => broker.begin_fill_bar(index, bar),
+            }
         }
         let recalc = broker.props.calc_on_order_fills;
         let ordinary = !self.g.forming || broker.props.calc_on_every_tick;
@@ -1941,6 +2027,9 @@ impl PineStudy {
                 && p.error.is_none()
                 && let (Some(broker), Some(last)) = (&mut self.g.broker, &p.g.broker)
                 && (broker.props.calc_on_every_tick || broker.props.calc_on_order_fills)
+                // Filling on the traded bars: its fills start again from
+                // them (the chart's bars here are Heikin Ashi's).
+                && !broker.props.standard_ohlc
                 && let Some(previous) = p.g.bars.get(0)
                 && previous.time == bar.time
             {
@@ -1978,6 +2067,8 @@ impl Study for PineStudy {
             g.links = links.to_vec();
         }
         g.link_at = c.index;
+        // A script on a timeframe of its own runs on its own bars.
+        g.real = c.real.copied().filter(|_| self.higher.is_none());
         g.main_tf = c.tf;
         g.last_time = c.last_time;
         g.loaded = c.loaded;

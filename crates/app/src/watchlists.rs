@@ -3,13 +3,17 @@
 //! fold, rows dragged to reorder or move between sections, and live prices.
 //! Saved in the workspace; a list is a JSON array of symbols and section
 //! headers (older lists, plain symbol arrays, still load).
+//!
+//! Symbols can carry a coloured flag, as on TradingView: one per symbol,
+//! the same in every list, and each colour a list of its own (the "Red
+//! list") in the switcher. Saved as the `flags` setting.
 
 use crate::app::App;
-use crate::i18n::{msg, tr, trf};
+use crate::i18n::{msg, nt, tr, trf};
 use crate::icons::ph;
 use crate::motion;
 use crate::theme::{self, Theme};
-use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use opentern_core::Symbol;
 use opentern_data::Request;
 use serde::{Deserialize, Serialize};
@@ -57,6 +61,80 @@ impl Watchlist {
     }
 }
 
+/// A flag's colour (TradingView's seven).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Flag {
+    #[default]
+    Red,
+    Blue,
+    Green,
+    Orange,
+    Purple,
+    Cyan,
+    Pink,
+}
+
+impl Flag {
+    pub const ALL: [Flag; 7] = [
+        Flag::Red,
+        Flag::Blue,
+        Flag::Green,
+        Flag::Orange,
+        Flag::Purple,
+        Flag::Cyan,
+        Flag::Pink,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Flag::Red => nt!("Red"),
+            Flag::Blue => nt!("Blue"),
+            Flag::Green => nt!("Green"),
+            Flag::Orange => nt!("Orange"),
+            Flag::Purple => nt!("Purple"),
+            Flag::Cyan => nt!("Cyan"),
+            Flag::Pink => nt!("Pink"),
+        }
+    }
+
+    /// Its list's name.
+    pub fn list_name(self) -> &'static str {
+        match self {
+            Flag::Red => nt!("Red list"),
+            Flag::Blue => nt!("Blue list"),
+            Flag::Green => nt!("Green list"),
+            Flag::Orange => nt!("Orange list"),
+            Flag::Purple => nt!("Purple list"),
+            Flag::Cyan => nt!("Cyan list"),
+            Flag::Pink => nt!("Pink list"),
+        }
+    }
+
+    /// The same in every theme: a flag means its colour.
+    pub fn color(self) -> Color32 {
+        match self {
+            Flag::Red => Color32::from_rgb(0xF2, 0x36, 0x45),
+            Flag::Blue => Color32::from_rgb(0x29, 0x62, 0xFF),
+            Flag::Green => Color32::from_rgb(0x08, 0x99, 0x81),
+            Flag::Orange => Color32::from_rgb(0xFF, 0x98, 0x00),
+            Flag::Purple => Color32::from_rgb(0x9C, 0x27, 0xB0),
+            Flag::Cyan => Color32::from_rgb(0x00, 0xBC, 0xD4),
+            Flag::Pink => Color32::from_rgb(0xE9, 0x1E, 0x63),
+        }
+    }
+}
+
+/// A flagged symbol. Kept in the order they were flagged (each colour's
+/// list shows them so, until sorted).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Flagged {
+    pub flag: Flag,
+    pub symbol: Symbol,
+}
+
+/// The setting flags are saved in.
+const FLAGS_KEY: &str = "flags";
+
 #[derive(Clone, Copy, PartialEq)]
 enum SortBy {
     Symbol,
@@ -67,6 +145,8 @@ enum SortBy {
 /// What a click in the widget asked for, applied after drawing.
 enum Act {
     Pick(Symbol),
+    /// Open in new workspace.
+    PickNew(Symbol),
     Remove(usize),
     ToTop(usize),
     /// Move item `from` to just after the section header at `to` (or the
@@ -77,6 +157,8 @@ enum Act {
     Fold(usize),
     RenameSection(usize),
     RemoveSection(usize),
+    /// Flag a symbol, or take its flag off (`None`).
+    SetFlag(Symbol, Option<Flag>),
 }
 
 /// Ids for the bits of edit state the widget keeps between frames.
@@ -117,6 +199,83 @@ impl App {
 
     pub fn watchlist(&self) -> Vec<Symbol> {
         self.watchlists[self.active_list].symbols()
+    }
+
+    pub(crate) fn load_flags(store: &opentern_core::Store) -> Vec<Flagged> {
+        store
+            .value(FLAGS_KEY)
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_flags(&mut self) {
+        let json = serde_json::to_string(&self.flags).unwrap_or_default();
+        if let Err(e) = self.store.set_value(FLAGS_KEY, &json) {
+            crate::diag::crumb(format!("couldn't save flags: {e}"));
+        }
+    }
+
+    /// A symbol's flag, if it has one.
+    pub(crate) fn flag_of(&self, id: &str) -> Option<Flag> {
+        self.flags.iter().find(|f| f.symbol.id == id).map(|f| f.flag)
+    }
+
+    /// The symbols flagged `flag`, in their list's order.
+    pub(crate) fn flagged(&self, flag: Flag) -> Vec<Symbol> {
+        self.flags
+            .iter()
+            .filter(|f| f.flag == flag)
+            .map(|f| f.symbol.clone())
+            .collect()
+    }
+
+    /// Flags a symbol (a new colour goes to the end of that colour's
+    /// list), or takes its flag off. A colour's list that's left empty
+    /// while open closes, back to the list before it.
+    pub(crate) fn set_flag(&mut self, s: &Symbol, flag: Option<Flag>) {
+        let at = self.flags.iter().position(|f| f.symbol.id == s.id);
+        match (at, flag) {
+            (Some(k), Some(f)) if self.flags[k].flag == f => return,
+            (Some(k), _) => {
+                self.flags.remove(k);
+            }
+            (None, None) => return,
+            (None, Some(_)) => {}
+        }
+        if let Some(f) = flag {
+            self.flags.push(Flagged {
+                flag: f,
+                symbol: s.clone(),
+            });
+            self.last_flag = f;
+        }
+        if let Some(open) = self.flag_view
+            && !self.flags.iter().any(|f| f.flag == open)
+        {
+            self.flag_view = None;
+            self.subscribe_quotes();
+        }
+        self.save_flags();
+    }
+
+    /// Opens a colour's list, or the watchlists again (`None`).
+    pub(crate) fn show_flagged(&mut self, flag: Option<Flag>) {
+        if self.flag_view != flag {
+            self.flag_view = flag;
+            self.subscribe_quotes();
+        }
+    }
+
+    /// What the rows show: the open colour's list, or the open watchlist.
+    fn shown_list(&self) -> Watchlist {
+        match self.flag_view {
+            Some(f) => Watchlist {
+                id: 0,
+                name: tr(f.list_name()).to_string(),
+                items: self.flagged(f).into_iter().map(Item::Symbol).collect(),
+            },
+            None => self.watchlists[self.active_list].clone(),
+        }
     }
 
     pub(crate) fn save_watchlists(&mut self) {
@@ -177,6 +336,16 @@ impl App {
                 }
             }
         }
+        let mut flags = false;
+        for f in &mut self.flags {
+            if f.symbol.id == from.id {
+                f.symbol = to.clone();
+                flags = true;
+            }
+        }
+        if flags {
+            self.save_flags();
+        }
         let mut charts = false;
         let slots = self.slots.iter_mut().flatten().map(|s| &mut s.chart);
         for c in std::iter::once(&mut self.chart).chain(slots) {
@@ -210,6 +379,8 @@ impl App {
                     "COINBASE" => "Coinbase",
                     "BYBIT" => "Bybit",
                     "KRAKEN" => "Kraken",
+                    "BITFINEX" => "Bitfinex",
+                    "GEMINI" => "Gemini",
                     "HYPERLIQUID" => "Hyperliquid",
                     e => e,
                 };
@@ -230,6 +401,13 @@ impl App {
     /// prices).
     pub(crate) fn subscribe_quotes(&mut self) {
         let mut symbols = self.watchlist();
+        if let Some(f) = self.flag_view {
+            for s in self.flagged(f) {
+                if !symbols.iter().any(|x| x.id == s.id) {
+                    symbols.push(s);
+                }
+            }
+        }
         let charted: Vec<Symbol> = std::iter::once(&self.chart)
             .chain(self.slots.iter().flatten().map(|s| &s.chart))
             .map(|c| c.symbol.clone())
@@ -252,7 +430,12 @@ impl App {
         self.hub.send(Request::Quotes { symbols });
     }
 
+    /// Adds it to the open list (a colour's list flags it).
     pub fn add_to_watchlist(&mut self, s: Symbol) {
+        if let Some(f) = self.flag_view {
+            self.set_flag(&s, Some(f));
+            return;
+        }
         let list = &mut self.watchlists[self.active_list];
         if !list.items.iter().any(|i| matches!(i, Item::Symbol(x) if x.id == s.id)) {
             list.items.push(Item::Symbol(s));
@@ -262,6 +445,9 @@ impl App {
 
     /// Whether the open list has this symbol.
     pub(crate) fn watching(&self, id: &str) -> bool {
+        if let Some(f) = self.flag_view {
+            return self.flag_of(id) == Some(f);
+        }
         self.watchlists[self.active_list]
             .items
             .iter()
@@ -270,7 +456,9 @@ impl App {
 
     /// Adds the symbol to the open list, or takes it out if it's there.
     pub(crate) fn toggle_watch(&mut self, s: &Symbol) {
-        if self.watching(&s.id) {
+        if self.flag_view.is_some() && self.watching(&s.id) {
+            self.set_flag(s, None);
+        } else if self.watching(&s.id) {
             self.watchlists[self.active_list]
                 .items
                 .retain(|i| !matches!(i, Item::Symbol(x) if x.id == s.id));
@@ -309,7 +497,11 @@ impl App {
                 .unwrap_or(f64::NEG_INFINITY)
         };
         let last = |s: &Symbol| quotes.get(&s.id).map(|q| q.0).unwrap_or(f64::NEG_INFINITY);
-        let items = &mut self.watchlists[self.active_list].items;
+        let mut shown = self.shown_list().items;
+        let items = match self.flag_view {
+            Some(_) => &mut shown,
+            None => &mut self.watchlists[self.active_list].items,
+        };
         let before = items.clone();
         let sort = |run: &mut [Item], reverse: bool| {
             run.sort_by(|a, b| {
@@ -336,10 +528,42 @@ impl App {
                 break;
             }
         }
+        if let Some(f) = self.flag_view {
+            // That colour's flags take the sorted order, the others stay.
+            let order: Vec<String> = shown
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Symbol(s) => Some(s.id.clone()),
+                    Item::Section { .. } => None,
+                })
+                .collect();
+            let (mut mine, rest): (Vec<Flagged>, Vec<Flagged>) =
+                std::mem::take(&mut self.flags).into_iter().partition(|x| x.flag == f);
+            mine.sort_by_key(|x| order.iter().position(|id| *id == x.symbol.id));
+            self.flags = rest;
+            self.flags.extend(mine);
+            self.save_flags();
+            return;
+        }
+        self.save_watchlists();
+    }
+
+    /// Moves list `from` to place `to` (a dragged tab, or Move left/right
+    /// on its menu); the open one stays open. Saved with the new order.
+    pub(crate) fn move_watchlist(&mut self, from: usize, to: usize) {
+        let n = self.watchlists.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        let open = self.watchlists[self.active_list].id;
+        let l = self.watchlists.remove(from);
+        self.watchlists.insert(to, l);
+        self.active_list = self.watchlists.iter().position(|l| l.id == open).unwrap_or(0);
         self.save_watchlists();
     }
 
     fn new_watchlist(&mut self, ctx: &egui::Context) {
+        self.flag_view = None;
         let id = self.watchlists.iter().map(|w| w.id).max().unwrap_or(0) + 1;
         let name = trf!("List {}", self.watchlists.len() + 1);
         self.watchlists.push(Watchlist {
@@ -412,9 +636,10 @@ impl App {
                         }
                         return;
                     }
-                    let name = self.watchlists[self.active_list].name.clone();
-                    let resp = title_button(ui, t, &name);
-                    if resp.double_clicked() {
+                    let flagged = self.flag_view;
+                    let name = self.shown_list().name;
+                    let resp = title_button(ui, t, &name, flagged);
+                    if resp.double_clicked() && flagged.is_none() {
                         open_rename = true;
                     }
                     self.still_open(ui, &resp, "watchlist");
@@ -424,11 +649,12 @@ impl App {
                             ui.set_width(210.0);
                             ui.spacing_mut().item_spacing.y = 1.0;
                             let w = crate::widgets::menu_item;
-                            if w(ui, t, Some(ph::PENCIL_SIMPLE), tr("Rename"), "", false).clicked() {
+                            if flagged.is_none() && w(ui, t, Some(ph::PENCIL_SIMPLE), tr("Rename"), "", false).clicked()
+                            {
                                 open_rename = true;
                                 ui.close();
                             }
-                            if w(ui, t, Some(ph::ROWS), tr("Add section"), "", false).clicked() {
+                            if flagged.is_none() && w(ui, t, Some(ph::ROWS), tr("Add section"), "", false).clicked() {
                                 add_section = true;
                                 ui.close();
                             }
@@ -436,7 +662,18 @@ impl App {
                                 self.new_watchlist(ui.ctx());
                                 ui.close();
                             }
-                            if self.watchlists.len() > 1 {
+                            if let Some(f) = flagged {
+                                crate::widgets::menu_rule(ui, t);
+                                if crate::widgets::menu_danger(ui, t, Some(crate::widgets::FLAG_ICON), tr("Clear list"))
+                                    .clicked()
+                                {
+                                    self.flags.retain(|x| x.flag != f);
+                                    self.flag_view = None;
+                                    self.save_flags();
+                                    self.subscribe_quotes();
+                                    ui.close();
+                                }
+                            } else if self.watchlists.len() > 1 {
                                 crate::widgets::menu_rule(ui, t);
                                 if crate::widgets::menu_danger(ui, t, Some(ph::TRASH), tr("Delete list")).clicked() {
                                     delete = true;
@@ -524,6 +761,7 @@ impl App {
                 }
             });
         if let Some(k) = switch {
+            self.flag_view = None;
             self.active_list = k;
             ui.data_mut(|d| d.insert_temp::<Option<String>>(state_id("rename"), None));
             self.save_watchlists();
@@ -539,36 +777,147 @@ impl App {
     fn watchlist_switcher(&mut self, ui: &mut Ui, t: &Theme) {
         let mut switch = None;
         let mut new = false;
-        if self.watchlists.len() < 2 {
+        let mut flag_pick = None;
+        let colours: Vec<(Flag, usize)> = Flag::ALL
+            .into_iter()
+            .map(|f| (f, self.flags.iter().filter(|x| x.flag == f).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        if self.watchlists.len() < 2 && colours.is_empty() {
             return;
         }
         let seen_id = state_id("switcher-seen");
         let seen: Option<usize> = ui.data(|d| d.get_temp(seen_id));
-        let reveal = seen != Some(self.active_list);
-        egui::ScrollArea::horizontal()
+        // Which tab is lit: a list's index, or past them a colour's place.
+        let lit = match self.flag_view {
+            Some(f) => self.watchlists.len() + f as usize,
+            None => self.active_list,
+        };
+        let reveal = seen != Some(lit);
+        // A list's tab dragged sideways to a new place (as workspace pills
+        // are), or moved one place by its menu.
+        let drag_id = state_id("list-drag");
+        let mut dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id)).flatten();
+        let pointer = ui.ctx().pointer_latest_pos();
+        let n = self.watchlists.len();
+        let mut centres = Vec::with_capacity(n);
+        // The tabs' middle: the scroll area is as tall as the panel.
+        let mut tab_y = None;
+        let mut drop = None;
+        let mut reorder = None;
+        let row = egui::ScrollArea::horizontal()
             .id_salt("watchlist-switcher")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
                     for (k, l) in self.watchlists.iter().enumerate() {
-                        let on = k == self.active_list;
-                        let tip = trf!("{} · {} symbols", l.name, l.symbols().len());
-                        let r = list_tab(ui, t, &l.name, on).on_hover_text(tip);
+                        let on = k == self.active_list && self.flag_view.is_none();
+                        let sense = if n > 1 { Sense::click_and_drag() } else { Sense::click() };
+                        let mut r = list_tab(ui, t, &l.name, on, sense);
+                        centres.push(r.rect.center().x);
+                        tab_y = Some(r.rect.center().y);
+                        if r.dragged() {
+                            dragging = Some(k);
+                        }
+                        if r.drag_stopped()
+                            && let Some(from) = dragging.take()
+                            && let Some(p) = pointer
+                        {
+                            drop = Some((from, p.x));
+                        }
+                        if dragging.is_none() {
+                            r = r.on_hover_text(trf!("{} · {} symbols", l.name, l.symbols().len()));
+                        }
                         if on && reveal {
                             r.scroll_to_me(Some(Align::Center));
                         }
                         if r.clicked() && !on {
                             switch = Some(k);
                         }
+                        if n > 1 {
+                            egui::Popup::context_menu(&r).show(|ui| {
+                                ui.set_width(200.0);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                let w = crate::widgets::menu_item;
+                                if k > 0 && w(ui, t, Some(ph::ARROW_LEFT), tr("Move left"), "", false).clicked() {
+                                    reorder = Some((k, k - 1));
+                                    ui.close();
+                                }
+                                if k + 1 < n && w(ui, t, Some(ph::ARROW_RIGHT), tr("Move right"), "", false).clicked() {
+                                    reorder = Some((k, k + 1));
+                                    ui.close();
+                                }
+                            });
+                        }
                     }
-                    if list_tab(ui, t, ph::PLUS, false).clicked() {
+                    for &(f, n) in &colours {
+                        let on = self.flag_view == Some(f);
+                        let tip = trf!("{} · {} symbols", tr(f.list_name()), n);
+                        let r = flag_tab(ui, t, f, on).on_hover_text(tip);
+                        if on && reveal {
+                            r.scroll_to_me(Some(Align::Center));
+                        }
+                        if r.clicked() && !on {
+                            flag_pick = Some(f);
+                        }
+                    }
+                    if list_tab(ui, t, ph::PLUS, false, Sense::click()).clicked() {
                         new = true;
+                    }
+                    // A tab held near either end scrolls the row on, so it
+                    // can go to a place out of view.
+                    if dragging.is_some()
+                        && let Some(p) = pointer
+                    {
+                        let view = ui.clip_rect();
+                        let dir = if p.x < view.left() + 28.0 {
+                            1.0
+                        } else if p.x > view.right() - 28.0 {
+                            -1.0
+                        } else {
+                            0.0
+                        };
+                        if dir != 0.0 {
+                            let dt = ui.input(|i| i.stable_dt).min(0.05);
+                            ui.scroll_with_delta_animation(
+                                vec2(dir * 400.0 * dt, 0.0),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                            ui.ctx().request_repaint();
+                        }
                     }
                 });
             });
-        ui.data_mut(|d| d.insert_temp(seen_id, self.active_list));
+        ui.data_mut(|d| d.insert_temp(seen_id, lit));
+        // A drag whose release this row didn't see (its tab gone) ends here.
+        if !ui.input(|i| i.pointer.any_down()) {
+            dragging = None;
+        }
+        ui.data_mut(|d| d.insert_temp(drag_id, dragging));
+        // Where a dragged tab would land: a short accent bar in the gap.
+        if let (Some(from), Some(p), Some(y)) = (dragging, pointer, tab_y) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let x = crate::workspaces::gap_x(&centres, crate::workspaces::drop_index(&centres, from, p.x), from);
+            ui.painter()
+                .with_clip_rect(row.inner_rect)
+                .vline(x, y - 9.0..=y + 9.0, Stroke::new(2.0, t.accent));
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(state_id("drop-bar"), pos2(x, y)));
+        }
+        if let Some((from, x)) = drop {
+            reorder = Some((from, crate::workspaces::drop_index(&centres, from, x)));
+        }
+        if let Some((from, to)) = reorder {
+            self.move_watchlist(from, to);
+            return;
+        }
+        if let Some(f) = flag_pick {
+            ui.data_mut(|d| d.insert_temp::<Option<String>>(state_id("rename"), None));
+            self.show_flagged(Some(f));
+        }
         if let Some(k) = switch {
+            self.flag_view = None;
             self.active_list = k;
             ui.data_mut(|d| d.insert_temp::<Option<String>>(state_id("rename"), None));
             self.save_watchlists();
@@ -596,7 +945,10 @@ impl App {
     }
 
     fn watchlist_rows(&mut self, ui: &mut Ui, t: &Theme) {
-        let list = self.watchlists[self.active_list].clone();
+        let list = self.shown_list();
+        // A colour's list: no sections, no reordering, and × takes the flag off.
+        let view = self.flag_view;
+        let last_flag = self.last_flag;
         let now_ms = jiff::Timestamp::now().as_millisecond();
         if !self.demo && !self.quotes.is_empty() {
             // A stalled feed sends nothing that would repaint.
@@ -614,9 +966,9 @@ impl App {
                     if ch.abs() < 0.005 {
                         t.text2
                     } else if ch > 0.0 {
-                        t.pos
+                        t.up()
                     } else {
-                        t.neg
+                        t.down()
                     },
                 )
             }
@@ -625,7 +977,7 @@ impl App {
                 (
                     crate::format::price(*last, s.precision_at(*last)),
                     crate::format::signed_pct(pct),
-                    if pct >= 0.0 { t.pos } else { t.neg },
+                    if pct >= 0.0 { t.up() } else { t.down() },
                 )
             }
             _ => ("—".into(), "—".into(), t.text3),
@@ -690,15 +1042,60 @@ impl App {
         let drag_id = state_id("drag");
         let section_edit_id = state_id("section-rename");
         let mut section_edit: Option<(usize, String)> = ui.data(|d| d.get_temp(section_edit_id)).flatten();
+        // `OPENTERN_STILL=watch-drag` (`:bar`): the second symbol held over
+        // the list (the workspace row), for screenshots.
+        let still_at = self.still_watch_drag.map(|bar| {
+            if bar {
+                self.ws.bar.center()
+            } else {
+                ui.max_rect().center()
+            }
+        });
+        let pointer = still_at.or(ui.ctx().pointer_interact_pos());
+        if still_at.is_some()
+            && let Some(k) = list
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| matches!(i, Item::Symbol(_)))
+                .nth(1)
+                .map(|(k, _)| k)
+        {
+            ui.data_mut(|d| d.insert_temp(drag_id, Some(k)));
+        }
         let dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id)).flatten();
+        // A symbol held over the workspace row opens in a new workspace
+        // when dropped there.
+        let over_bar = pointer.is_some_and(|p| self.ws.bar.contains(p));
+        let to_bar = dragging
+            .and_then(|k| match list.items.get(k) {
+                Some(Item::Symbol(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .filter(|_| over_bar);
         let mut acts: Vec<Act> = Vec::new();
         let mut slots: Vec<(usize, Rect)> = Vec::new();
         let mut hidden = false;
+        // A row well out of view only takes its room (a long list drew
+        // every row each frame); its place still counts for drops.
+        let skipped = |ui: &mut Ui, k: usize| -> Option<Rect> {
+            let r = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 30.0));
+            (dragging != Some(k) && !ui.clip_rect().expand(90.0).intersects(r)).then(|| ui.allocate_space(r.size()).1)
+        };
         egui::ScrollArea::vertical().id_salt("watchlist-rows").show(ui, |ui| {
+            // Rows wash a little past their left edge, into the panel's
+            // margin, so a row's flag sits inside its highlight.
+            ui.set_clip_rect(ui.clip_rect().with_min_x(ui.clip_rect().min.x - ROW_OUT));
             for (k, item) in list.items.iter().enumerate() {
                 match item {
                     Item::Section { section, collapsed } => {
                         hidden = *collapsed;
+                        if section_edit.as_ref().is_none_or(|(at, _)| *at != k)
+                            && let Some(r) = skipped(ui, k)
+                        {
+                            slots.push((k, r));
+                            continue;
+                        }
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click_and_drag());
                         slots.push((k, rect));
@@ -721,7 +1118,8 @@ impl App {
                         let inside = ui.rect_contains_pointer(rect);
                         let hov = motion::toggle(ui.ctx(), resp.id, inside, motion::MICRO);
                         let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::same(6), motion::with_alpha(t.hover_wash(), hov));
+                        let wash = rect.with_min_x(rect.left() - ROW_OUT);
+                        p.rect_filled(wash, CornerRadius::same(6), motion::with_alpha(t.hover_wash(), hov));
                         p.text(
                             pos2(rect.left() + 10.0, rect.center().y),
                             Align2::CENTER_CENTER,
@@ -764,7 +1162,12 @@ impl App {
                         if hidden {
                             continue;
                         }
+                        if let Some(r) = skipped(ui, k) {
+                            slots.push((k, r));
+                            continue;
+                        }
                         let (last, chg, col) = price(s);
+                        let flag = self.flag_of(&s.id);
                         let stale = self.stale_quote(s, now_ms);
                         let active = self.chart.symbol.id == s.id;
                         let (rect, resp) =
@@ -772,17 +1175,20 @@ impl App {
                         slots.push((k, rect));
                         // The pointer, not `hovered()`: the × button on top would
                         // otherwise take the hover, hide itself and flicker.
-                        let inside = ui.rect_contains_pointer(rect) && dragging.is_none();
+                        // The wash reaches past the row's left edge, over its flag.
+                        let wash = rect.with_min_x(rect.left() - ROW_OUT);
+                        let fz = Rect::from_center_size(pos2(rect.left() + FLAG_X, rect.center().y), vec2(16.0, 24.0));
+                        let inside = ui.rect_contains_pointer(wash) && dragging.is_none();
                         let hov = motion::toggle(ui.ctx(), resp.id, inside, motion::MICRO);
                         let lifted = dragging == Some(k);
                         let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::same(6), motion::with_alpha(t.hover_wash(), hov));
+                        p.rect_filled(wash, CornerRadius::same(6), motion::with_alpha(t.hover_wash(), hov));
                         if active {
-                            p.rect_filled(rect, CornerRadius::same(6), t.accent_soft());
+                            p.rect_filled(wash, CornerRadius::same(6), t.accent_soft());
                         }
                         if lifted {
                             p.rect_stroke(
-                                rect,
+                                wash,
                                 CornerRadius::same(6),
                                 Stroke::new(1.0, t.accent.gamma_multiply(0.6)),
                                 egui::StrokeKind::Inside,
@@ -791,11 +1197,11 @@ impl App {
                         let y = rect.center().y;
                         ui.data_mut(|d| d.insert_temp(right_id, rect.right()));
                         let name_font = theme::medium(13.0);
-                        self.logos.paint(p, t, s, pos2(rect.left() + 15.0, y), 9.0);
-                        let room = name_right - rect.left() - 30.0;
+                        self.logos.paint(p, t, s, pos2(rect.left() + 25.0, y), 9.0);
+                        let room = name_right - rect.left() - 40.0;
                         let name = crate::format::elide_to(p, s.ticker(), &name_font, room);
                         p.text(
-                            pos2(rect.left() + 30.0, y),
+                            pos2(rect.left() + 40.0, y),
                             Align2::LEFT_CENTER,
                             name,
                             name_font,
@@ -808,6 +1214,28 @@ impl App {
                             theme::regular(13.0),
                             if stale.is_some() { t.text3 } else { t.text },
                         );
+                        // The flag at the left edge: its colour when set, an
+                        // outline on hover to set one (the colour used last).
+                        if flag.is_some() || inside {
+                            let fr = ui.interact(fz, resp.id.with("flag"), Sense::click());
+                            match flag {
+                                Some(f) => paint_flag(ui.painter(), fz.center(), 13.0, f.color()),
+                                None => {
+                                    // Only a hint of the colour on hover; it's full once flagged.
+                                    let c = motion::lerp_color(t.text3, last_flag.color(), 0.4 * motion::hover(&fr));
+                                    paint_flag_outline(ui.painter(), fz.center(), 13.0, motion::with_alpha(c, hov));
+                                }
+                            }
+                            let tip = if flag.is_some() { tr("Remove flag") } else { tr("Flag") };
+                            let fr = fr.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if fr.clicked() {
+                                acts.push(Act::SetFlag(
+                                    s.clone(),
+                                    if flag.is_some() { None } else { Some(last_flag) },
+                                ));
+                                continue;
+                            }
+                        }
                         if inside {
                             let x = Rect::from_center_size(pos2(rect.right() - 12.0, y), vec2(20.0, 20.0));
                             let xr = ui.interact(x, resp.id.with("x"), Sense::click());
@@ -815,7 +1243,10 @@ impl App {
                             ui.painter()
                                 .text(x.center(), Align2::CENTER_CENTER, ph::X, theme::regular(12.0), c);
                             if xr.clicked() {
-                                acts.push(Act::Remove(k));
+                                acts.push(match view {
+                                    Some(_) => Act::SetFlag(s.clone(), None),
+                                    None => Act::Remove(k),
+                                });
                                 continue;
                             }
                         } else {
@@ -840,31 +1271,55 @@ impl App {
                                 acts.push(Act::Pick(s.clone()));
                                 ui.close();
                             }
-                            if w(ui, t, Some(ph::ARROW_LINE_UP), tr("Move to top"), "", false).clicked() {
+                            if w(ui, t, Some(ph::BROWSERS), tr("Open in new workspace"), "", false).clicked() {
+                                acts.push(Act::PickNew(s.clone()));
+                                ui.close();
+                            }
+                            crate::widgets::submenu(ui, t, Some(crate::widgets::FLAG_ICON), tr("Flag"), 170.0, |ui| {
+                                for f in Flag::ALL {
+                                    let paint =
+                                        |p: &egui::Painter, r: Rect, _| paint_flag(p, r.center(), 14.0, f.color());
+                                    let on = flag == Some(f);
+                                    if crate::widgets::menu_item_painted_trailing(ui, t, paint, tr(f.name()), on, 0.0)
+                                        .clicked()
+                                    {
+                                        acts.push(Act::SetFlag(s.clone(), if on { None } else { Some(f) }));
+                                        ui.close();
+                                    }
+                                }
+                                if flag.is_some() {
+                                    crate::widgets::menu_rule(ui, t);
+                                    if crate::widgets::menu_item(ui, t, Some(ph::X), tr("Remove flag"), "", false)
+                                        .clicked()
+                                    {
+                                        acts.push(Act::SetFlag(s.clone(), None));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            if view.is_none()
+                                && w(ui, t, Some(ph::ARROW_LINE_UP), tr("Move to top"), "", false).clicked()
+                            {
                                 acts.push(Act::ToTop(k));
                                 ui.close();
                             }
-                            if !sections.is_empty() {
-                                ui.menu_button(
-                                    egui::RichText::new(trf!("{}   Move to section", ph::ROWS)).size(13.5),
-                                    |ui| {
-                                        ui.set_min_width(180.0);
-                                        for (at, name) in &sections {
-                                            if crate::widgets::menu_item(ui, t, None, name, "", false).clicked() {
-                                                acts.push(Act::ToSection(k, Some(*at)));
-                                                ui.close();
-                                            }
-                                        }
-                                        if crate::widgets::menu_item(ui, t, None, tr("No section"), "", false).clicked()
-                                        {
-                                            acts.push(Act::ToSection(k, None));
+                            if view.is_none() && !sections.is_empty() {
+                                crate::widgets::submenu(ui, t, Some(ph::ROWS), tr("Move to section"), 180.0, |ui| {
+                                    for (at, name) in &sections {
+                                        if crate::widgets::menu_item(ui, t, None, name, "", false).clicked() {
+                                            acts.push(Act::ToSection(k, Some(*at)));
                                             ui.close();
                                         }
-                                    },
-                                );
+                                    }
+                                    if crate::widgets::menu_item(ui, t, None, tr("No section"), "", false).clicked() {
+                                        acts.push(Act::ToSection(k, None));
+                                        ui.close();
+                                    }
+                                });
                             }
-                            if crate::widgets::menu_danger(ui, t, Some(ph::TRASH), tr("Remove from watchlist"))
-                                .clicked()
+                            if view.is_none()
+                                && crate::widgets::menu_danger(ui, t, Some(ph::TRASH), tr("Remove from watchlist"))
+                                    .clicked()
                             {
                                 acts.push(Act::Remove(k));
                                 ui.close();
@@ -873,7 +1328,9 @@ impl App {
                     }
                 }
             }
-            // While dragging: a line where the row will land; dropping moves it.
+            // While dragging: a line where the row will land; dropping moves
+            // it. Over the workspace row, the row shows where it goes instead.
+            // A colour's list isn't reordered.
             if let Some(from) = dragging {
                 let y = ui.input(|i| i.pointer.interact_pos().map(|p| p.y));
                 if let Some(y) = y {
@@ -887,13 +1344,20 @@ impl App {
                         .find(|(k, _)| *k == slot)
                         .map(|(_, r)| r.top())
                         .or_else(|| slots.last().map(|(_, r)| r.bottom()));
-                    if let Some(ly) = line_y {
+                    if let Some(ly) = line_y
+                        && view.is_none()
+                        && to_bar.is_none()
+                    {
                         let r = ui.max_rect();
                         ui.painter()
                             .hline(r.x_range().shrink(4.0), ly, Stroke::new(2.0, t.accent));
                     }
                     if ui.input(|i| i.pointer.any_released()) {
-                        acts.push(Act::Move(from, slot));
+                        if let Some(s) = &to_bar {
+                            acts.push(Act::PickNew(s.clone()));
+                        } else if view.is_none() && !over_bar {
+                            acts.push(Act::Move(from, slot));
+                        }
                         ui.data_mut(|d| d.insert_temp::<Option<usize>>(drag_id, None));
                     }
                 } else {
@@ -902,11 +1366,25 @@ impl App {
             }
         });
 
+        let released = ui.input(|i| i.pointer.any_released());
+        // The held symbol rides with the pointer.
+        if let Some(Item::Symbol(s)) = dragging.and_then(|k| list.items.get(k))
+            && let Some(at) = pointer
+            && !released
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            self.drag_chip(ui, t, s, at, to_bar.is_some());
+        }
+        let held = to_bar.filter(|_| !released);
+        let pass = ui.ctx().cumulative_pass_nr();
+        self.ws.incoming = held.map(|s| (s.ticker().to_string(), pass));
+
         let mut changed = false;
         for a in acts {
             let items = &mut self.watchlists[self.active_list].items;
             match a {
                 Act::Pick(s) => self.open_symbol_synced(s),
+                Act::PickNew(s) => self.open_in_new_workspace(s),
                 Act::Remove(k) => {
                     items.remove(k);
                     changed = true;
@@ -953,6 +1431,7 @@ impl App {
                     items.remove(k);
                     changed = true;
                 }
+                Act::SetFlag(s, f) => self.set_flag(&s, f),
             }
         }
         ui.data_mut(|d| d.insert_temp(section_edit_id, section_edit));
@@ -962,22 +1441,58 @@ impl App {
     }
 }
 
+impl App {
+    /// A dragged row's card under the pointer: its logo and ticker on a
+    /// small raised card, ringed in the accent over the workspace row
+    /// (where dropping opens it in a new workspace).
+    fn drag_chip(&self, ui: &Ui, t: &Theme, s: &Symbol, at: Pos2, to_bar: bool) {
+        let ctx = ui.ctx();
+        let id = egui::Id::new("watchlist-drag-chip");
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, id));
+        let color = if to_bar { t.accent } else { t.text };
+        let g = p.layout_no_wrap(s.ticker().to_string(), theme::medium(13.0), color);
+        let size = vec2(g.size().x + 42.0, 30.0);
+        // Below and right of the pointer; left of it near the window's edge
+        // (the watchlist sits at the right).
+        let mut min = at + vec2(14.0, 10.0);
+        if min.x + size.x > ctx.content_rect().right() - 6.0 {
+            min.x = at.x - 10.0 - size.x;
+        }
+        let r = Rect::from_min_size(min, size);
+        let radius = CornerRadius::same(8);
+        p.add(ui.visuals().popup_shadow.as_shape(r, radius));
+        p.rect_filled(r, radius, t.popup());
+        if to_bar {
+            p.rect_filled(r, radius, t.accent_soft());
+        }
+        let ring = if to_bar { t.accent.gamma_multiply(0.7) } else { t.edge() };
+        p.rect_stroke(r, radius, Stroke::new(1.0, ring), egui::StrokeKind::Inside);
+        self.logos.paint(&p, t, s, pos2(r.left() + 17.0, r.center().y), 9.0);
+        p.galley(pos2(r.left() + 32.0, r.center().y - g.size().y / 2.0), g, color);
+    }
+}
+
 /// The list's name as a button: a soft wash on hover and while its menu is
 /// open, and a caret that turns.
-fn title_button(ui: &mut Ui, t: &Theme, name: &str) -> egui::Response {
+fn title_button(ui: &mut Ui, t: &Theme, name: &str, flag: Option<Flag>) -> egui::Response {
     let font = theme::semibold(14.0);
     let g = ui.painter().layout_no_wrap(name.to_string(), font, t.text);
-    let width = (g.size().x + 40.0).min(ui.available_width());
+    // A colour's list has its flag before the name.
+    let lead = if flag.is_some() { 20.0 } else { 0.0 };
+    let width = (g.size().x + 40.0 + lead).min(ui.available_width());
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let hover = motion::toggle(ui.ctx(), resp.id, resp.hovered() || open, motion::MICRO);
     let turn = motion::toggle(ui.ctx(), resp.id.with("caret"), open, motion::STANDARD);
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(8), motion::with_alpha(t.hover_wash(), hover));
-    let room = rect.width() - 36.0;
+    if let Some(f) = flag {
+        paint_flag(p, pos2(rect.left() + 16.0, rect.center().y), 14.0, f.color());
+    }
+    let room = rect.width() - 36.0 - lead;
     let shown = crate::format::elide_to(p, name, &theme::semibold(14.0), room);
     p.text(
-        pos2(rect.left() + 8.0, rect.center().y),
+        pos2(rect.left() + 8.0 + lead, rect.center().y),
         Align2::LEFT_CENTER,
         shown,
         theme::semibold(14.0),
@@ -994,11 +1509,11 @@ fn title_button(ui: &mut Ui, t: &Theme, name: &str) -> egui::Response {
 }
 
 /// A list's name as a tab in the switcher: lit when it's the open list.
-fn list_tab(ui: &mut Ui, t: &Theme, text: &str, on: bool) -> egui::Response {
+fn list_tab(ui: &mut Ui, t: &Theme, text: &str, on: bool, sense: egui::Sense) -> egui::Response {
     let font = theme::medium(12.5);
     let g = ui.painter().layout_no_wrap(text.to_string(), font, t.text);
     let w = (g.size().x + 20.0).min(180.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), sense);
     let hover = motion::toggle(ui.ctx(), resp.id.with("h"), resp.hovered(), motion::MICRO);
     let on_k = motion::toggle(ui.ctx(), resp.id.with("on"), on, motion::MICRO);
     let p = ui.painter();
@@ -1024,6 +1539,141 @@ fn list_tab(ui: &mut Ui, t: &Theme, text: &str, on: bool) -> egui::Response {
         c,
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A colour's list as a tab in the switcher: its flag, lit when open.
+fn flag_tab(ui: &mut Ui, t: &Theme, f: Flag, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 26.0), egui::Sense::click());
+    let hover = motion::toggle(ui.ctx(), resp.id.with("h"), resp.hovered(), motion::MICRO);
+    let on_k = motion::toggle(ui.ctx(), resp.id.with("on"), on, motion::MICRO);
+    let p = ui.painter();
+    let r = egui::CornerRadius::same(7);
+    p.rect_filled(rect, r, motion::with_alpha(t.hover_wash(), hover * (1.0 - on_k)));
+    if on_k > 0.0 {
+        p.rect(
+            rect,
+            r,
+            motion::with_alpha(t.hover, on_k),
+            Stroke::new(1.0, motion::with_alpha(t.edge(), on_k)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    paint_flag(p, rect.center(), 15.0, f.color());
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// How far a watchlist row's highlight reaches past its left edge (into
+/// the panel's margin), so the row's flag sits inside it.
+const ROW_OUT: f32 = 8.0;
+
+/// Where a row's flag is centred, from the row's left edge.
+const FLAG_X: f32 = 4.0;
+
+/// A filled flag in its colour, centred on `at`: a banner with a notch cut
+/// into its right side, `size` wide.
+pub(crate) fn paint_flag(p: &egui::Painter, at: egui::Pos2, size: f32, color: Color32) {
+    // egui fills only convex shapes, so the flag is two halves that meet
+    // (and overlap a pixel) on the notch's line.
+    let g = FlagShape::new(at, size);
+    let e = 1.0;
+    let x = g.notch - (g.x1 - g.notch) * e / (g.mid - g.y0);
+    let top = [
+        pos2(g.x0, g.y0),
+        pos2(g.x1, g.y0),
+        pos2(x, g.mid + e),
+        pos2(g.x0, g.mid + e),
+    ];
+    let bottom = [
+        pos2(g.x0, g.mid - e),
+        pos2(x, g.mid - e),
+        pos2(g.x1, g.y1),
+        pos2(g.x0, g.y1),
+    ];
+    let (rl, rt) = (g.round, g.round * 0.8);
+    p.add(egui::Shape::convex_polygon(
+        round_corners(&top, &[rl, rt, 0.0, 0.0]),
+        color,
+        Stroke::NONE,
+    ));
+    p.add(egui::Shape::convex_polygon(
+        round_corners(&bottom, &[0.0, 0.0, rt, rl]),
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// The same flag as an outline (the hover hint to set one).
+pub(crate) fn paint_flag_outline(p: &egui::Painter, at: egui::Pos2, size: f32, color: Color32) {
+    let g = FlagShape::new(at, size - 1.0);
+    let pts = [
+        pos2(g.x0, g.y0),
+        pos2(g.x1, g.y0),
+        pos2(g.notch, g.mid),
+        pos2(g.x1, g.y1),
+        pos2(g.x0, g.y1),
+    ];
+    let (rl, rt) = (g.round, g.round * 0.8);
+    p.add(egui::Shape::closed_line(
+        round_corners(&pts, &[rl, rt, 0.0, rt, rl]),
+        Stroke::new(1.2, color),
+    ));
+}
+
+/// Where a flag's edges fall.
+struct FlagShape {
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    mid: f32,
+    notch: f32,
+    round: f32,
+}
+
+impl FlagShape {
+    fn new(at: egui::Pos2, w: f32) -> Self {
+        let h = w * 0.72;
+        Self {
+            x0: at.x - w / 2.0,
+            x1: at.x + w / 2.0,
+            y0: at.y - h / 2.0,
+            y1: at.y + h / 2.0,
+            mid: at.y,
+            notch: at.x + w / 2.0 - w * 0.24,
+            round: (h * 0.14).max(1.0),
+        }
+    }
+}
+
+/// `pts` with each corner rounded by its radius (0 keeps it sharp).
+fn round_corners(pts: &[egui::Pos2], radii: &[f32]) -> Vec<egui::Pos2> {
+    let n = pts.len();
+    let mut out = Vec::with_capacity(n * 6);
+    for i in 0..n {
+        let (a, c, b) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+        let (u, v) = ((a - c).normalized(), (b - c).normalized());
+        let half = u.dot(v).clamp(-1.0, 1.0).acos() / 2.0;
+        if radii[i] <= 0.0 || half < 1e-3 {
+            out.push(c);
+            continue;
+        }
+        // How far along each edge the curve starts, kept within half of it.
+        let d = (radii[i] / half.tan()).min(0.5 * (a - c).length().min((b - c).length()));
+        let r = d * half.tan();
+        let centre = c + (u + v).normalized() * (r / half.sin());
+        let (from, to) = ((c + u * d - centre).angle(), (c + v * d - centre).angle());
+        let mut sweep = to - from;
+        if sweep > std::f32::consts::PI {
+            sweep -= std::f32::consts::TAU;
+        } else if sweep < -std::f32::consts::PI {
+            sweep += std::f32::consts::TAU;
+        }
+        for k in 0..=5 {
+            let ang = from + sweep * k as f32 / 5.0;
+            out.push(centre + r * egui::Vec2::angled(ang));
+        }
+    }
+    out
 }
 
 /// How many lately charted US stocks keep their quote (`App::ext_recent`).
@@ -1060,5 +1710,327 @@ mod tests {
         };
         assert_eq!(w.symbols().len(), 2);
         assert_eq!(w.sections(), vec![(1, "Majors".to_string())]);
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+    use crate::drive::Driver;
+
+    /// The row menu's Flag lines up with its other rows, and its colours
+    /// open right beside it, not across the screen (issue #41 review).
+    #[test]
+    fn the_flag_menu_opens_beside_its_row() {
+        let mut d = Driver::new("watch-flag-menu");
+        d.frame(vec![]);
+        let btc = d.app.watchlist()[0].clone();
+        let r = d.text_rect(btc.ticker()).expect("the first row");
+        d.right_click(r.center());
+        let open = d.text_rect(tr("Open chart")).expect("the row menu");
+        let flag = d.text_rect(tr("Flag")).expect("its Flag row");
+        assert!((flag.left() - open.left()).abs() < 0.5, "{flag:?} vs {open:?}");
+        d.move_to(flag.center());
+        d.frame(vec![]);
+        let red = d.text_rect(tr("Red")).expect("the colours");
+        let pink = d.text_rect(tr("Pink")).expect("the last colour");
+        // Next to the row, on whichever side has room, and its first
+        // colour level with it.
+        assert!((red.left() - flag.left()).abs() < 260.0, "{red:?} vs {flag:?}");
+        assert!((red.center().y - flag.center().y).abs() < 12.0, "{red:?} vs {flag:?}");
+        assert!(pink.top() > red.top());
+    }
+
+    /// The lists' tabs reorder: a tab dragged past another lands there,
+    /// Move right on a tab's menu moves it one place, the open list stays
+    /// open, and the new order is saved.
+    #[test]
+    fn list_tabs_reorder() {
+        let mut d = Driver::new("watch-reorder-lists");
+        for (id, name) in [(901, "Alpha"), (902, "Beta"), (903, "Gamma")] {
+            d.app.watchlists.push(Watchlist {
+                id,
+                name: name.into(),
+                items: Vec::new(),
+            });
+        }
+        // Gamma open: its name is also the title, the others only tabs.
+        d.app.active_list = d.app.watchlists.len() - 1;
+        d.app.save_watchlists();
+        d.frame(vec![]);
+        let names = |d: &Driver| d.app.watchlists.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+        let saved = |d: &Driver| {
+            d.app
+                .store
+                .watchlists()
+                .iter()
+                .map(|l| l.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let first = names(&d)[0].clone();
+        assert_eq!(names(&d)[1..], ["Alpha", "Beta", "Gamma"]);
+        // Alpha held and moved past Beta: the drop bar shows in the gap
+        // after Beta, level with the tabs; let go, it lands there.
+        let alpha = d.text_rect("Alpha").expect("Alpha's tab");
+        let beta = d.text_rect("Beta").expect("Beta's tab");
+        let to = pos2(beta.right() + 6.0, beta.center().y);
+        let press = |p, pressed| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        d.move_to(alpha.center());
+        d.frame(vec![press(alpha.center(), true)]);
+        for k in 1..=8 {
+            d.frame(vec![egui::Event::PointerMoved(
+                alpha.center() + (to - alpha.center()) * (k as f32 / 8.0),
+            )]);
+        }
+        let bar: Pos2 = d.ctx.data(|m| m.get_temp(state_id("drop-bar"))).expect("the drop bar");
+        assert!(
+            (bar.y - beta.center().y).abs() < 4.0,
+            "level with the tabs: {bar:?} vs {beta:?}"
+        );
+        assert!(bar.x > beta.right() - 2.0, "after Beta: {bar:?} vs {beta:?}");
+        d.frame(vec![press(to, false)]);
+        d.frame(vec![]);
+        assert_eq!(names(&d), [first.as_str(), "Beta", "Alpha", "Gamma"]);
+        assert_eq!(saved(&d), names(&d), "saved");
+        assert_eq!(
+            d.app.watchlists[d.app.active_list].name, "Gamma",
+            "the open list stays open"
+        );
+        // Beta's menu: Move right puts it back after Alpha.
+        let beta = d.text_rect("Beta").expect("Beta's tab");
+        d.right_click(beta.center());
+        let item = d.text_rect(tr("Move right")).expect("its menu");
+        d.click(item.center());
+        d.frame(vec![]);
+        assert_eq!(names(&d), [first.as_str(), "Alpha", "Beta", "Gamma"]);
+        assert_eq!(saved(&d), names(&d), "saved");
+        assert_eq!(d.app.watchlists[d.app.active_list].name, "Gamma");
+        // The last tab's menu: Move left only. (Gamma is also the title,
+        // above the tabs.)
+        let tab = d
+            .text_rects("Gamma")
+            .into_iter()
+            .max_by(|a, b| a.top().total_cmp(&b.top()))
+            .expect("Gamma's tab");
+        d.key(egui::Key::Escape, egui::Modifiers::NONE);
+        d.right_click(tab.center());
+        assert!(d.text_rect(tr("Move left")).is_some());
+        assert!(
+            d.text_rect(tr("Move right")).is_none(),
+            "the last tab has no Move right"
+        );
+        assert_eq!(d.app.panics, 0);
+    }
+
+    /// A tab held at the end of a row too long to show scrolls the row on,
+    /// and lets go at the end: the list lands last.
+    #[test]
+    fn list_tab_drag_scrolls_the_row() {
+        let mut d = Driver::new("watch-reorder-scroll");
+        for id in 0..12 {
+            d.app.watchlists.push(Watchlist {
+                id: 950 + id,
+                name: format!("Long list name {id}"),
+                items: Vec::new(),
+            });
+        }
+        d.app.active_list = 0;
+        d.app.save_watchlists();
+        d.frame(vec![]);
+        let last = d.text_rect("Long list name 11").expect("the last tab");
+        assert!(last.left() > d.screen.x, "the last tab starts out of view: {last:?}");
+        let from = d.text_rect("Long list name 0").expect("the first tab");
+        let press = |p, pressed| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        d.move_to(from.center());
+        d.frame(vec![press(from.center(), true)]);
+        // Past the row's right end, then held there: without the row
+        // scrolling, the tabs out of view would stay right of the pointer.
+        let end = pos2(d.screen.x - 2.0, from.center().y);
+        for k in 1..=8 {
+            d.frame(vec![egui::Event::PointerMoved(
+                from.center() + (end - from.center()) * (k as f32 / 8.0),
+            )]);
+        }
+        for _ in 0..240 {
+            d.frame(vec![egui::Event::PointerMoved(end)]);
+        }
+        let row = d.app.watchlists.len();
+        d.frame(vec![press(end, false)]);
+        d.frame(vec![]);
+        assert_eq!(d.app.watchlists.len(), row);
+        assert_eq!(d.app.watchlists.last().unwrap().name, "Long list name 0", "landed last");
+        let last = d.text_rect("Long list name 11").expect("the last tab");
+        assert!(last.right() < d.screen.x, "the row scrolled on: {last:?}");
+        assert_eq!(d.app.panics, 0);
+    }
+
+    /// A row's Open in new workspace opens its chart in a new workspace at
+    /// the end of the row, with no symbol search; the one shown before
+    /// keeps its chart.
+    #[test]
+    fn a_row_opens_in_a_new_workspace() {
+        let mut d = Driver::new("watch-new-ws");
+        d.frame(vec![]);
+        let before = d.app.chart.symbol.id.clone();
+        let other = d
+            .app
+            .watchlist()
+            .into_iter()
+            .find(|s| s.id != before)
+            .expect("another symbol");
+        let r = d.text_rect(other.ticker()).expect("its row");
+        d.right_click(r.center());
+        let item = d.text_rect(tr("Open in new workspace")).expect("the row menu's item");
+        d.click(item.center());
+        d.frame(vec![]);
+        assert_eq!(d.app.ws.list.len(), 2);
+        assert_eq!(d.app.ws.current, 1, "the new one is shown");
+        assert_eq!(d.app.chart.symbol.id, other.id);
+        assert!(d.app.modal.is_none(), "no symbol search");
+        let first = d.app.ws.list[0].saved.as_ref().expect("the first one, kept");
+        assert_eq!(first.charts[0].symbol.id, before);
+    }
+
+    /// A row dragged onto the workspace row opens in a new workspace
+    /// there (the row shows it while held); the list keeps its order.
+    #[test]
+    fn a_row_dropped_on_the_workspaces_opens_there() {
+        let mut d = Driver::new("watch-drag-ws");
+        d.frame(vec![]);
+        let before = d.app.chart.symbol.id.clone();
+        let order: Vec<String> = d.app.watchlist().iter().map(|s| s.id.clone()).collect();
+        let other = d
+            .app
+            .watchlist()
+            .into_iter()
+            .find(|s| s.id != before)
+            .expect("another symbol");
+        let row = d.text_rect(other.ticker()).expect("its row").center();
+        let bar = pos2(d.screen.x / 2.0, crate::workspaces::BAR_H / 2.0);
+        d.move_to(row);
+        d.frame(vec![Driver::button(row, true)]);
+        for k in 1..=8 {
+            d.move_to(row + (bar - row) * (k as f32 / 8.0));
+        }
+        d.frame(vec![]);
+        assert_eq!(
+            d.app.ws.incoming.as_ref().map(|(s, _)| s.as_str()),
+            Some(other.ticker()),
+            "the row shows where it goes"
+        );
+        assert!(
+            d.text_rects(other.ticker())
+                .iter()
+                .any(|r| r.top() < crate::workspaces::BAR_H),
+            "its pill in the row"
+        );
+        d.frame(vec![Driver::button(bar, false)]);
+        d.frame(vec![]);
+        assert_eq!(d.app.ws.list.len(), 2);
+        assert_eq!(d.app.ws.current, 1);
+        assert_eq!(d.app.chart.symbol.id, other.id);
+        assert!(d.app.ws.incoming.is_none());
+        let after: Vec<String> = d.app.watchlist().iter().map(|s| s.id.clone()).collect();
+        assert_eq!(after, order, "not moved in the list");
+        assert_eq!(d.app.panics, 0);
+    }
+
+    /// A row's flag sets the colour used last, a colour's list shows only
+    /// its symbols (adding to it flags, sorting sorts it), and its last
+    /// flag taken off goes back to the watchlist. Saved as it changes.
+    #[test]
+    fn flags_mark_symbols_and_make_lists() {
+        let mut d = Driver::new("watch-flags");
+        d.frame(vec![]);
+        let list = d.app.watchlist();
+        let (btc, eth) = (list[0].clone(), list[1].clone());
+        // A click on the row's left edge flags it.
+        let r = d.text_rect(btc.ticker()).expect("the first row");
+        d.move_to(r.center());
+        d.click(egui::pos2(r.left() - 41.0, r.center().y));
+        assert_eq!(d.app.flag_of(&btc.id), Some(Flag::Red));
+        d.app.set_flag(&eth, Some(Flag::Blue));
+        assert_eq!(d.app.last_flag, Flag::Blue);
+
+        // The red list: only its symbol, under its name.
+        d.app.show_flagged(Some(Flag::Red));
+        d.frame(vec![]);
+        assert!(d.text_rect(tr("Red list")).is_some());
+        assert!(d.text_rect(btc.ticker()).is_some());
+        assert!(
+            d.text_rect(eth.ticker()).is_none(),
+            "the blue one isn't in the red list"
+        );
+        // Adding flags; the watchlist stays as it was.
+        let n = d.app.watchlists[d.app.active_list].items.len();
+        let spy = Symbol::bare("AMEX:SPY");
+        d.app.add_to_watchlist(spy.clone());
+        assert!(d.app.watching(&spy.id));
+        assert_eq!(d.app.watchlists[d.app.active_list].items.len(), n);
+        let ids = |a: &App| a.flagged(Flag::Red).iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&d.app), [btc.id.clone(), spy.id.clone()]);
+        // Already A–Z by symbol: a click on the heading turns it round.
+        d.frame(vec![]);
+        let head = d.text_rect(tr("Symbol")).expect("the Symbol heading");
+        d.click(head.center());
+        assert_eq!(ids(&d.app), [spy.id.clone(), btc.id.clone()]);
+
+        // Saved, the blue flag kept apart from the red list's order.
+        let saved: Vec<Flagged> = serde_json::from_str(&d.app.store.value("flags").unwrap()).unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(App::load_flags(&d.app.store), d.app.flags);
+
+        // A pair moved to another exchange keeps its flag.
+        let to = Symbol::bare("KRAKEN:XBTUSD");
+        d.app.pair_replaced(btc.clone(), to.clone());
+        assert_eq!(d.app.flag_of(&to.id), Some(Flag::Red));
+
+        // The red list emptied: back to the watchlist.
+        d.app.set_flag(&to, None);
+        d.app.toggle_watch(&spy);
+        assert_eq!(d.app.flag_of(&spy.id), None);
+        assert_eq!(d.app.flag_view, None);
+        d.frame(vec![]);
+        assert!(d.text_rect(eth.ticker()).is_some());
+        assert_eq!(d.app.panics, 0);
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    /// A frame's cost with a long watchlist open.
+    /// `cargo test --release -p opentern long_watchlist -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn long_watchlist_frame_times() {
+        let mut d = crate::drive::Driver::new("long-watchlist");
+        d.app.layout.widget = Some(crate::shell::Widget::Watchlist);
+        let list = d.app.active_list;
+        for k in 0..400 {
+            let s = opentern_core::Symbol::bare(&format!("BINANCE:T{k}USDT"));
+            d.app.quotes.insert(s.id.clone(), (100.0 + k as f64, 99.0));
+            d.app.watchlists[list].items.push(super::Item::Symbol(s));
+        }
+        for _ in 0..10 {
+            d.frame(vec![]);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..60 {
+            d.frame(vec![]);
+        }
+        println!(
+            "long watchlist: {:.2} ms a frame",
+            start.elapsed().as_secs_f64() * 1e3 / 60.0
+        );
     }
 }

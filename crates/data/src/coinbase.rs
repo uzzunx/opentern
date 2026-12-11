@@ -7,7 +7,7 @@ use crate::provider::{self, Error, Live, Provider, Result, num};
 use opentern_core::{AssetKind, Bar, Symbol, Timeframe, Unit};
 
 const REST: &str = "https://api.exchange.coinbase.com";
-const WS_HOST: &str = "ws-feed.exchange.coinbase.com";
+pub(crate) const WS_HOST: &str = "ws-feed.exchange.coinbase.com";
 const PAGE: i64 = 300;
 
 pub struct Coinbase {
@@ -64,6 +64,7 @@ pub(crate) fn parse_candles(v: &serde_json::Value) -> Result<Vec<Bar>> {
                 high: num(r.get(2)?)?,
                 open: num(r.get(3)?)?,
                 close: num(r.get(4)?)?,
+                quote_volume: None,
                 volume: num(r.get(5)?)?,
             })
         })
@@ -87,13 +88,21 @@ pub(crate) fn parse_match(v: &serde_json::Value) -> Option<(i64, f64, f64)> {
 impl Coinbase {
     fn window(&self, sym: &Symbol, tf: Timeframe, from: i64, to: i64) -> Result<Vec<Bar>> {
         let g = granularity(tf).ok_or_else(|| Error::Bad(format!("Coinbase has no {} bars", tf.label())))?;
+        let now = provider::now_ms();
+        if from > now {
+            return Ok(Vec::new());
+        }
         let url = format!(
             "{REST}/products/{}/candles?granularity={g}&start={}&end={}",
             product(sym),
             provider::rfc3339(from),
-            provider::rfc3339(to)
+            provider::rfc3339(to.min(now))
         );
-        parse_candles(&provider::get_json(&self.agent, &url)?)
+        // Asked for a window past now, Coinbase fills it with bars from
+        // the future (Dec 2026): only what's started is kept.
+        let mut bars = parse_candles(&provider::get_json(&self.agent, &url)?)?;
+        bars.retain(|b| b.time <= now);
+        Ok(bars)
     }
 
     pub fn symbols(&self) -> Result<Vec<Symbol>> {
@@ -138,7 +147,14 @@ impl Provider for Coinbase {
 
     fn before(&self, sym: &Symbol, tf: Timeframe, end: i64, n: usize) -> Result<Vec<Bar>> {
         let ms = tf.millis().unwrap_or(86_400_000);
-        provider::page_back(|e| self.window(sym, tf, e - ms * (PAGE - 1), e), end, n)
+        // Time windows: several asked for at once.
+        provider::page_back_at_once(
+            |e| self.window(sym, tf, e - ms * (PAGE - 1), e),
+            end,
+            n,
+            ms * PAGE,
+            PAGE as usize,
+        )
     }
 
     fn stream(&self, sym: &Symbol, tf: Timeframe, sink: &mut dyn FnMut(Live) -> bool) -> Result<()> {

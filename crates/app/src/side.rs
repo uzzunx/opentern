@@ -30,12 +30,17 @@ pub struct Side {
     /// The markets it follows, by key (settings key `calendar_markets`;
     /// read on first use).
     cal_markets: Option<Vec<String>>,
+    /// Sessions, worked out once a minute (`sessions.rs`).
+    pub(crate) sessions: crate::sessions::Cache,
 }
 
 /// The Calendar's views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CalTab {
+    /// Trading sessions: the forex sessions' clock and the markets'
+    /// hours (`sessions.rs`).
     #[default]
+    Sessions,
     Upcoming,
     Holidays,
     /// The chart's symbol: its dividends and splits.
@@ -57,6 +62,7 @@ impl Default for Side {
             folded: None,
             cal_tab: CalTab::default(),
             cal_markets: None,
+            sessions: Default::default(),
         }
     }
 }
@@ -192,7 +198,7 @@ impl App {
                                 theme::medium(12.5),
                                 t.text,
                             );
-                            let col = if r.change_pct >= 0.0 { t.pos } else { t.neg };
+                            let col = if r.change_pct >= 0.0 { t.up() } else { t.down() };
                             p.text(
                                 rect.right_center() - vec2(6.0, 0.0),
                                 egui::Align2::RIGHT_CENTER,
@@ -322,7 +328,7 @@ impl App {
 
     /// The markets the Calendar follows (settings key `calendar_markets`;
     /// US and India until picked).
-    fn cal_picked(&mut self) -> Vec<&'static CalMarket> {
+    pub(crate) fn cal_picked(&mut self) -> Vec<&'static CalMarket> {
         if self.side.cal_markets.is_none() {
             let saved: Option<Vec<String>> = self
                 .store
@@ -348,10 +354,15 @@ impl App {
     }
 
     /// The market picker at the top right of the Calendar: the markets
-    /// followed, and a menu to tick them.
+    /// followed, and a menu to tick them and the forex sessions (those
+    /// only show in Sessions).
     pub(crate) fn calendar_picker(&mut self, ui: &mut Ui, t: &Theme) {
         let picked = self.cal_picked();
-        let names: Vec<&str> = picked.iter().map(|m| tr(m.short)).collect();
+        let fx = self.fx_picked();
+        let mut names: Vec<&str> = picked.iter().map(|m| tr(m.short)).collect();
+        if !fx.is_empty() && self.side.cal_tab == CalTab::Sessions {
+            names.insert(0, tr("Forex"));
+        }
         let label = match names.len() {
             0 => tr("Markets").to_string(),
             1..=3 => names.join(" · "),
@@ -360,6 +371,10 @@ impl App {
         let resp = crate::shell::small_button(ui, t, &format!("{label}  {}", ph::CARET_DOWN), false);
         self.still_open(ui, &resp, "calendar-markets");
         let mut toggle = None;
+        let mut fx_toggle = None;
+        let sessions = self.side.cal_tab == CalTab::Sessions;
+        // As tall as the window allows; the rest scrolls.
+        let max_h = (ui.ctx().content_rect().height() - 80.0).max(200.0);
         egui::Popup::menu(&resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -370,35 +385,68 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 // A box's edge shows on the menu's surface.
                 ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1.0, t.text3);
-                let mut heading = None;
-                for m in CAL_MARKETS {
-                    if m.region != heading {
-                        heading = m.region;
-                        if let Some(h) = m.region {
-                            crate::widgets::menu_rule(ui, t);
-                            crate::widgets::menu_heading(ui, t, tr(h));
-                        }
-                    }
-                    let mut on = picked.iter().any(|p| p.key == m.key);
-                    let row = ui
-                        .horizontal(|ui| {
-                            ui.add_space(8.0);
-                            if crate::widgets::checkbox(ui, &mut on, tr(m.name)).changed() {
-                                toggle = Some(m.key);
+                egui::ScrollArea::vertical()
+                    .id_salt("calendar-markets")
+                    .max_height(max_h)
+                    .show(ui, |ui| {
+                        ui.set_width(W);
+                        // The forex sessions only show in Sessions: first there.
+                        if sessions {
+                            crate::widgets::menu_heading(ui, t, tr("Forex sessions"));
+                            for s in &opentern_series::builtins::FX_SESSIONS {
+                                let mut on = fx.iter().any(|f| f.key == s.key);
+                                let row = ui
+                                    .horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        if crate::widgets::checkbox(ui, &mut on, tr(s.name)).changed() {
+                                            fx_toggle = Some(s.key);
+                                        }
+                                    })
+                                    .response;
+                                // Its colour on the clock and the chart.
+                                let c =
+                                    egui::Color32::from_rgb((s.color >> 16) as u8, (s.color >> 8) as u8, s.color as u8);
+                                ui.painter().circle_filled(
+                                    pos2(row.rect.left() + W - 12.0, row.rect.center().y),
+                                    4.0,
+                                    c,
+                                );
                             }
-                        })
-                        .response;
-                    ui.painter().text(
-                        pos2(row.rect.left() + W - 8.0, row.rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        m.note,
-                        theme::regular(11.5),
-                        t.text3,
-                    );
-                }
+                        }
+                        // Every market under its region, as listed.
+                        let mut first = !sessions;
+                        for region in REGIONS {
+                            if !first {
+                                crate::widgets::menu_rule(ui, t);
+                            }
+                            first = false;
+                            crate::widgets::menu_heading(ui, t, tr(region));
+                            for m in CAL_MARKETS.iter().filter(|m| m.region == region) {
+                                let mut on = picked.iter().any(|p| p.key == m.key);
+                                let row = ui
+                                    .horizontal(|ui| {
+                                        ui.add_space(8.0);
+                                        if crate::widgets::checkbox(ui, &mut on, tr(m.name)).changed() {
+                                            toggle = Some(m.key);
+                                        }
+                                    })
+                                    .response;
+                                ui.painter().text(
+                                    pos2(row.rect.left() + W - 8.0, row.rect.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    m.note,
+                                    theme::regular(11.5),
+                                    t.text3,
+                                );
+                            }
+                        }
+                    });
             });
         if let Some(k) = toggle {
             self.cal_toggle(k);
+        }
+        if let Some(k) = fx_toggle {
+            self.fx_toggle(k);
         }
     }
 
@@ -419,7 +467,11 @@ impl App {
             self.side.cal_tab = CalTab::Upcoming;
         }
         let ticker = self.chart.symbol.ticker().to_string();
-        let mut options = vec![(CalTab::Upcoming, tr("Upcoming")), (CalTab::Holidays, tr("Holidays"))];
+        let mut options = vec![
+            (CalTab::Sessions, tr("Sessions")),
+            (CalTab::Upcoming, tr("Upcoming")),
+            (CalTab::Holidays, tr("Holidays")),
+        ];
         if corporate {
             options.push((CalTab::Symbol, ticker.as_str()));
         }
@@ -434,6 +486,7 @@ impl App {
                 ui.set_max_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 2.0;
                 match self.side.cal_tab {
+                    CalTab::Sessions => self.calendar_sessions(ui, t),
                     CalTab::Upcoming => self.calendar_upcoming(ui, t, &picked),
                     CalTab::Holidays => {
                         let today = jiff::Timestamp::now().to_zoned(self.chart.tz.clone()).date();
@@ -700,8 +753,8 @@ impl App {
         for e in &c.earnings {
             let (kind, value, col) = match (e.eps, e.estimate) {
                 (None, est) => ('e', est.map(|x| trf!("Est. {}", eps2(x))).unwrap_or_default(), t.text3),
-                (Some(eps), Some(est)) if eps < est => ('m', trf!("EPS {}", eps2(eps)), t.neg),
-                (Some(eps), Some(_)) => ('E', trf!("EPS {}", eps2(eps)), t.pos),
+                (Some(eps), Some(est)) if eps < est => ('m', trf!("EPS {}", eps2(eps)), t.down()),
+                (Some(eps), Some(_)) => ('E', trf!("EPS {}", eps2(eps)), t.up()),
                 (Some(eps), None) => ('E', trf!("EPS {}", eps2(eps)), t.text),
             };
             let mut tip = e.estimate.map(|x| trf!("Estimate {}", eps2(x))).unwrap_or_default();
@@ -757,22 +810,25 @@ const MARKETS_KEY: &str = "calendar_markets";
 /// A market the Calendar can follow.
 pub(crate) struct CalMarket {
     /// Saved as this.
-    key: &'static str,
-    market: opentern_core::calendar::Market,
-    /// In the picker's label and under merged rows ("US").
-    short: &'static str,
-    /// In the picker's menu and as a Holidays section ("US Markets").
-    name: &'static str,
+    pub(crate) key: &'static str,
+    pub(crate) market: opentern_core::calendar::Market,
+    /// In the picker's label and under merged rows ("USA").
+    pub(crate) short: &'static str,
+    /// In the picker's menu and as a Holidays section ("USA").
+    pub(crate) name: &'static str,
     /// Its exchanges, quieter beside the name.
-    note: &'static str,
+    pub(crate) note: &'static str,
     /// Its flag (flag-icons' code).
-    flag: &'static str,
+    pub(crate) flag: &'static str,
     /// The menu's heading it falls under.
-    region: Option<&'static str>,
+    region: &'static str,
 }
 
+/// The picker's headings, in order.
+pub(crate) const REGIONS: [&str; 3] = ["Americas", "Europe", "Asia-Pacific"];
+
 /// Every market the Calendar knows, as the picker lists them.
-const CAL_MARKETS: &[CalMarket] = {
+pub(crate) const CAL_MARKETS: &[CalMarket] = {
     use opentern_core::calendar::{Market as M, Venue as V};
     const fn m(
         key: &'static str,
@@ -781,7 +837,7 @@ const CAL_MARKETS: &[CalMarket] = {
         name: &'static str,
         note: &'static str,
         flag: &'static str,
-        region: Option<&'static str>,
+        region: &'static str,
     ) -> CalMarket {
         CalMarket {
             key,
@@ -793,12 +849,12 @@ const CAL_MARKETS: &[CalMarket] = {
             region,
         }
     }
-    const EU: Option<&str> = Some("Europe");
-    const AP: Option<&str> = Some("Asia-Pacific");
-    const AM: Option<&str> = Some("Americas");
+    const EU: &str = "Europe";
+    const AP: &str = "Asia-Pacific";
+    const AM: &str = "Americas";
     &[
-        m("us", M::Us, "US", "US Markets", "NYSE · NASDAQ", "us", None),
-        m("india", M::India, "India", "Indian Markets", "NSE · BSE", "in", None),
+        m("us", M::Us, "USA", "USA", "NYSE · NASDAQ", "us", AM),
+        m("india", M::India, "India", "India", "NSE · BSE", "in", AP),
         m("london", M::Exchange(V::London), "London", "London", "LSE", "gb", EU),
         m(
             "frankfurt",
@@ -1275,6 +1331,8 @@ mod calendar_tests {
     fn calendar_markets_are_picked_and_kept() {
         let mut d = crate::drive::Driver::new("calendar-markets");
         d.app.layout.widget = Some(crate::shell::Widget::Calendar);
+        // Sessions (the first view) still has the forex sessions.
+        d.app.side.cal_tab = CalTab::Upcoming;
         d.frame(vec![]);
         let keys = |d: &crate::drive::Driver| {
             d.app

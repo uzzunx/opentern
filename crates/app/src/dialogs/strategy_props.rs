@@ -70,7 +70,7 @@ impl App {
         let json = if style == TradeMarkStyle::default() {
             String::new()
         } else {
-            serde_json::to_string(&style).expect("three booleans")
+            serde_json::to_string(&style).expect("booleans")
         };
         if self.store.set_value(&key, &json).is_ok() {
             self.each_chart(|a| a.strategies.key = (0, 0, 0, false));
@@ -129,7 +129,13 @@ impl StrategyProps {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .max_height(max_h)
-                .show(ui, |ui| self.form(ui, t));
+                .show(ui, |ui| {
+                    self.form(ui, t);
+                    // `OPENTERN_STILL=…,scroll-end` (screenshots): the Style switches.
+                    if std::env::var("OPENTERN_STILL").is_ok_and(|v| v.split(',').any(|p| p == "scroll-end")) {
+                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                    }
+                });
             let p = &mut self.p;
             let changed = p.diff_json(&self.base).as_object().is_some_and(|o| !o.is_empty())
                 || self.colors != [None; 3]
@@ -233,6 +239,28 @@ impl StrategyProps {
         form_row(ui, t, tr("Fill orders on bar close"), |ui| {
             crate::widgets::checkbox(ui, &mut p.process_orders_on_close, "");
         });
+        let info = |ui: &mut Ui, tip: &str| {
+            ui.label(
+                egui::RichText::new(crate::icons::ph::INFO)
+                    .font(crate::theme::regular(14.0))
+                    .color(t.text3),
+            )
+            .on_hover_text(tip);
+        };
+        form_row(ui, t, tr("Bar magnifier"), |ui| {
+            crate::widgets::checkbox(ui, &mut p.magnifier, "");
+            info(
+                ui,
+                tr("Fills orders on past bars along the smaller bars inside them, as TradingView's bar magnifier does"),
+            );
+        });
+        form_row(ui, t, tr("Fill on real prices"), |ui| {
+            crate::widgets::checkbox(ui, &mut p.standard_ohlc, "");
+            info(
+                ui,
+                tr("On a Heikin Ashi chart, fills orders at the real prices, not the chart's"),
+            );
+        });
         section(ui, t, tr("Colours"));
         let shown = crate::equity::colors(t, &self.colors);
         for (i, name) in [tr("Equity"), tr("Buy & hold"), tr("Drawdown")].into_iter().enumerate() {
@@ -249,6 +277,8 @@ impl StrategyProps {
             (tr("Trades on chart"), &mut self.marks.trades),
             (tr("Signal labels"), &mut self.marks.signal_labels),
             (tr("Quantity"), &mut self.marks.quantity),
+            (tr("Trade links"), &mut self.marks.links),
+            (tr("Position average price"), &mut self.marks.average),
         ] {
             form_row(ui, t, name, |ui| {
                 crate::widgets::checkbox(ui, on, "");

@@ -21,9 +21,12 @@ use crate::i18n::tr;
 mod alerts;
 mod analysis;
 mod app;
+mod backup;
 mod chart;
 mod claude;
+mod complete;
 mod daemon;
+mod debugger;
 mod diag;
 mod dialogs;
 mod dom;
@@ -44,7 +47,9 @@ mod logos;
 mod logos_bundled;
 mod motion;
 mod multi;
+mod nearby;
 mod notes;
+mod notify_page;
 mod objects;
 mod onboarding;
 mod overview;
@@ -56,21 +61,27 @@ mod pywatch;
 mod screener;
 mod scripting;
 mod seasonal;
+mod sessions;
 mod settings;
 mod shell;
 mod side;
 mod snapshot;
+mod sound;
 mod sources;
 mod strategy;
 mod sysfonts;
 mod theme;
 mod timezones;
+mod titlebar;
 mod transfer;
 mod updater;
 mod watcher;
 mod watchlists;
 mod whatsnew;
 mod widgets;
+#[cfg(windows)]
+mod win;
+mod windows;
 mod workspaces;
 
 use opentern_core::Store;
@@ -127,7 +138,13 @@ fn main() -> eframe::Result<()> {
                 println!("opentern {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "--data-dir" => data_dir = args.next().map(PathBuf::from),
+            // Made absolute: the folder is written into login items and
+            // handed to the background process, which start elsewhere.
+            "--data-dir" => {
+                data_dir = args
+                    .next()
+                    .map(|a| std::path::absolute(&a).unwrap_or_else(|_| PathBuf::from(a)))
+            }
             "--demo" => demo = true,
             "--daemon" => daemon = true,
             other => {
@@ -207,8 +224,15 @@ fn main() -> eframe::Result<()> {
     // attempt may already have taken the store; reopen it from disk then.
     let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(store)));
 
-    // The window icon (made by scripts/make-icons.py).
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-512.png")).unwrap_or_default();
+    let icon = windows::window_icon();
+    // A window built maximized is shown by winit before it is hidden again, so
+    // every start that restored a maximized window flashed; the flag is put
+    // back once the first frame is up. A separate workspace keeps its window
+    // state elsewhere, so it's left alone.
+    #[cfg(windows)]
+    if !separate {
+        win::take_restore();
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
@@ -234,6 +258,30 @@ fn main() -> eframe::Result<()> {
         persistence_path: separate.then(|| dir.clone()),
         ..Default::default()
     };
+    // Keep native window controls, but let the workspace row occupy the
+    // titlebar instead of placing a second row below it. Other platforms
+    // and detached chart windows keep their normal decorations.
+    #[cfg(target_os = "macos")]
+    let options = eframe::NativeOptions {
+        viewport: options
+            .viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
+        ..options
+    };
+    // Windows and Linux: no system title bar; the workspace row is ours
+    // (`titlebar.rs`), unless Settings → General → Window asks for it.
+    #[cfg(not(target_os = "macos"))]
+    let options = if titlebar::system_wanted() {
+        options
+    } else {
+        eframe::NativeOptions {
+            viewport: options.viewport.with_decorations(false),
+            ..options
+        }
+    };
+
     let run = |options: eframe::NativeOptions| {
         let slot = slot.clone();
         let dir = dir.clone();
@@ -250,6 +298,9 @@ fn main() -> eframe::Result<()> {
         )
     };
     let result = run_with_fallback(options, run);
+    // The window is gone: alerts that fired just before it closed finish
+    // sending.
+    alerts::finish_sending(std::time::Duration::from_secs(30));
     if let Err(e) = &result {
         fatal(&format!(
             "Opentern couldn't open its window:\n{e}\n\nThis usually means the graphics driver is missing or out of date."
@@ -341,3 +392,24 @@ fn attach_console() {
 
 #[cfg(test)]
 mod drive;
+
+/// macOS: whether a press in the (transparent) titlebar moves the window.
+/// AppKit decides that before egui sees the press, so the workspace row
+/// turns it off over its pills and buttons (`App::titlebar_drag`).
+#[cfg(target_os = "macos")]
+fn set_window_movable(handle: &impl raw_window_handle::HasWindowHandle, movable: bool) {
+    use raw_window_handle::RawWindowHandle;
+    let Ok(handle) = handle.window_handle() else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: eframe creates the AppKit view on the main thread, and owns it
+    // while the creation context or frame is borrowed. No pointer is retained.
+    unsafe {
+        let view = handle.ns_view.as_ptr().cast::<objc2::runtime::AnyObject>();
+        let window: *mut objc2::runtime::AnyObject = objc2::msg_send![view, window];
+        if !window.is_null() {
+            let _: () = objc2::msg_send![window, setMovable: movable];
+        }
+    }
+}

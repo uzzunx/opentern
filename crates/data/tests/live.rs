@@ -213,6 +213,7 @@ fn search_and_quotes() {
     hub.send(Request::Search {
         seq: 1,
         query: "eth".into(),
+        filter: Default::default(),
     });
     let symbols = opentern_core::starter_watchlist();
     // Binance quotes arrive over their own websocket: each must show up.
@@ -358,12 +359,42 @@ fn crypto_exchanges_history() {
     let latest = k.latest(&s, tf, 400).unwrap();
     assert!(latest.len() >= 300 && latest.windows(2).all(|w| w[0].time < w[1].time));
     println!("KRAKEN: {} hourly", latest.len());
+    provider_checks(
+        &opentern_data::bitfinex::Bitfinex::default(),
+        &crypto("BITFINEX:BTCUSD"),
+    );
+    provider_checks(
+        &opentern_data::bitfinex::Bitfinex::default(),
+        &crypto("BITFINEX:AAVEUSDT"),
+    );
+    // Gemini, too, keeps only its latest bars.
+    let g = opentern_data::gemini::Gemini::default();
+    let s = crypto("GEMINI:BTCUSD");
+    let latest = g.latest(&s, tf, 400).unwrap();
+    assert!(latest.len() >= 300 && latest.windows(2).all(|w| w[0].time < w[1].time));
+    assert!(
+        latest.iter().all(|b| b.time % 3_600_000 == 0),
+        "GEMINI: off the hour grid"
+    );
+    let daily = g.latest(&s, Timeframe::parse("1D").unwrap(), 30).unwrap();
+    assert!(
+        daily.iter().all(|b| b.time % 86_400_000 == 0),
+        "GEMINI: days not at UTC midnight"
+    );
+    println!("GEMINI: {} hourly, {} daily", latest.len(), daily.len());
 }
 
 #[test]
 #[ignore]
 fn crypto_exchanges_stream_through_the_hub() {
-    for id in ["BYBIT:BTCUSDT", "OKX:BTCUSDT", "COINBASE:BTCUSD", "KRAKEN:BTCUSD"] {
+    for id in [
+        "BYBIT:BTCUSDT",
+        "OKX:BTCUSDT",
+        "COINBASE:BTCUSD",
+        "KRAKEN:BTCUSD",
+        "BITFINEX:BTCUSD",
+        "GEMINI:BTCUSD",
+    ] {
         open(crypto(id), "1m", true);
     }
 }
@@ -378,6 +409,8 @@ fn crypto_symbol_lists() {
         ("okx", Okx::default().symbols()),
         ("coinbase", Coinbase::default().symbols()),
         ("kraken", Kraken::default().symbols()),
+        ("bitfinex", opentern_data::bitfinex::Bitfinex::default().symbols()),
+        ("gemini", opentern_data::gemini::Gemini::default().symbols()),
     ] {
         let list = list.unwrap_or_else(|e| panic!("{name}: {e}"));
         println!("{name}: {} symbols", list.len());
@@ -541,6 +574,8 @@ fn order_books_stay_in_sync() {
             "OKX:BTCUSDT",
             "COINBASE:BTCUSD",
             "KRAKEN:BTCUSD",
+            "BITFINEX:BTCUSD",
+            "GEMINI:BTCUSD",
             "HYPERLIQUID:BTCUSDC.P",
         ]
         .map(String::from)
@@ -927,7 +962,14 @@ fn yahoo_quotes_are_batched_shared_and_live() {
 fn other_exchanges_quote_live() {
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub::start(dir.path().to_path_buf(), false, Arc::new(|| {}));
-    let ids = ["BYBIT:BTCUSDT", "OKX:BTCUSDT", "COINBASE:BTCUSD", "KRAKEN:BTCUSD"];
+    let ids = [
+        "BYBIT:BTCUSDT",
+        "OKX:BTCUSDT",
+        "COINBASE:BTCUSD",
+        "KRAKEN:BTCUSD",
+        "BITFINEX:BTCUSD",
+        "GEMINI:BTCUSD",
+    ];
     let symbols: Vec<Symbol> = ids.iter().copied().map(crypto).collect();
     hub.send(Request::Quotes { symbols });
     let mut seen: std::collections::HashMap<String, Vec<f64>> = Default::default();
@@ -956,6 +998,165 @@ fn other_exchanges_quote_live() {
     assert!(live >= 3, "{seen:?}");
     // No faster than once a second each.
     assert!(seen.values().all(|v| v.len() <= 27), "{seen:?}");
+}
+
+/// Every source at once (issue #52): Binance's combined stream, other
+/// exchanges' streams, Yahoo's stocks, currencies and indices, and a
+/// formula mixing a coin and a stock. Binance keeps ticking while Yahoo
+/// is asked (it used to wait for each Yahoo reply), the formula follows
+/// its legs, and a new watchlist stops the old one's prices.
+#[test]
+#[ignore]
+fn every_source_quotes_together() {
+    use std::collections::HashMap;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::start(dir.path().to_path_buf(), false, Arc::new(|| {}));
+    let formula = "BINANCE:BTCUSDT/NASDAQ:AAPL";
+    let mut symbols = opentern_core::starter_watchlist();
+    symbols.extend(["BYBIT:BTCUSDT", "KRAKEN:BTCUSD"].map(crypto));
+    symbols.push(Symbol::bare(formula));
+    let ids: Vec<String> = symbols.iter().map(|s| s.id.clone()).collect();
+    hub.send(Request::Quotes { symbols });
+    let mut seen: HashMap<String, Vec<(Instant, f64)>> = HashMap::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(40) {
+        for e in hub.poll() {
+            if let Event::Quote { id, last, prev } = e {
+                assert!(last > 0.0 && prev > 0.0, "{id}: {last} {prev}");
+                seen.entry(id).or_default().push((Instant::now(), last));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for id in &ids {
+        let v = seen.get(id).map_or(&[][..], |v| &v[..]);
+        let gap = v.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap_or_default();
+        println!(
+            "{id:<22} {:>4} quotes, first after {:>5.1} s, longest gap {:>5.1} s",
+            v.len(),
+            v.first().map_or(f64::NAN, |q| (q.0 - start).as_secs_f64()),
+            gap.as_secs_f64()
+        );
+        assert!(!v.is_empty(), "no quote for {id}");
+    }
+    // Binance ticks all along, never waiting on anything else.
+    for id in ["BINANCE:BTCUSDT", "BINANCE:ETHUSDT"] {
+        let v = &seen[id];
+        assert!(v.len() >= 10, "{id}: {} quotes", v.len());
+        let first = v[0].0;
+        assert!(
+            first - start < Duration::from_secs(10),
+            "{id} first after {:?}",
+            first - start
+        );
+        let gap = v.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap();
+        assert!(gap < Duration::from_secs(8), "{id} stalled for {gap:?}");
+    }
+    // The formula is its legs' latest prices.
+    let (b, a) = (
+        seen["BINANCE:BTCUSDT"].last().unwrap().1,
+        seen["NASDAQ:AAPL"].last().unwrap().1,
+    );
+    let f = seen[formula].last().unwrap().1;
+    assert!((f / (b / a) - 1.0).abs() < 1e-3, "formula {f} vs {b} / {a}");
+    // A new watchlist: the old one's symbols stop.
+    hub.send(Request::Quotes {
+        symbols: vec![crypto("BINANCE:SOLUSDT")],
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = hub.poll();
+    let switched = Instant::now();
+    let mut after: HashMap<String, usize> = HashMap::new();
+    while switched.elapsed() < Duration::from_secs(15) {
+        for e in hub.poll() {
+            if let Event::Quote { id, .. } = e {
+                *after.entry(id).or_default() += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("after the switch: {after:?}");
+    assert!(after.get("BINANCE:SOLUSDT").is_some_and(|n| *n >= 3), "{after:?}");
+    assert_eq!(after.len(), 1, "the old list still quoted: {after:?}");
+}
+
+/// Every exchange's quote stream carries several pairs on one connection
+/// and takes a new pair without dropping the others (issue #76): each pair
+/// ticks within seconds, keeps ticking after the list changes, and the new
+/// pairs join. Prices and their bases are sane.
+#[test]
+#[ignore]
+fn exchange_quote_streams_follow_list_changes() {
+    use std::collections::HashMap;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::start(dir.path().to_path_buf(), false, Arc::new(|| {}));
+    let first = [
+        "BINANCE:BTCUSDT",
+        "BINANCE:BTCUSDT.P",
+        "BYBIT:BTCUSDT",
+        "BYBIT:BTCUSDT.P",
+        "OKX:BTCUSDT",
+        "OKX:BTCUSDT.P",
+        "COINBASE:BTCUSD",
+        "KRAKEN:BTCUSD",
+        "BITFINEX:BTCUSD",
+        "GEMINI:BTCUSD",
+        "HYPERLIQUID:BTCUSDC.P",
+    ];
+    let added = [
+        "BINANCE:ETHUSDT",
+        "BINANCE:ETHUSDT.P",
+        "BYBIT:ETHUSDT",
+        "BYBIT:ETHUSDT.P",
+        "OKX:ETHUSDT",
+        "OKX:ETHUSDT.P",
+        "COINBASE:ETHUSD",
+        "KRAKEN:ETHUSD",
+        "BITFINEX:ETHUSD",
+        "GEMINI:ETHUSD",
+        "HYPERLIQUID:ETHUSDC.P",
+    ];
+    let watch = |secs: u64| {
+        let mut seen: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            for e in hub.poll() {
+                if let Event::Quote { id, last, prev } = e {
+                    seen.entry(id).or_default().push((last, prev));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        seen
+    };
+    let report = |seen: &HashMap<String, Vec<(f64, f64)>>, ids: &[&str]| -> Vec<String> {
+        let mut quiet = Vec::new();
+        for id in ids {
+            let v = seen.get(*id).map_or(&[][..], |v| &v[..]);
+            let last = v.last().copied().unwrap_or((f64::NAN, f64::NAN));
+            println!("{id:<24} {:>4} quotes, last {:.2} base {:.2}", v.len(), last.0, last.1);
+            if let Some(&(l, p)) = v.last() {
+                assert!(l > 0.0 && p > 0.0 && (l / p - 1.0).abs() < 0.3, "{id}: {l} vs {p}");
+            }
+            // More than one: the stream moves it, not REST alone.
+            if v.len() < 2 {
+                quiet.push(id.to_string());
+            }
+        }
+        quiet
+    };
+    let syms = |ids: &[&str]| ids.iter().map(|i| crypto(i)).collect::<Vec<_>>();
+    hub.send(Request::Quotes { symbols: syms(&first) });
+    let seen = watch(30);
+    println!("-- first list");
+    let quiet = report(&seen, &first);
+    let both: Vec<&str> = first.iter().chain(&added).copied().collect();
+    hub.send(Request::Quotes { symbols: syms(&both) });
+    let seen = watch(30);
+    println!("-- with the new pairs");
+    let quiet2 = report(&seen, &both);
+    println!("quiet at first: {quiet:?}; after: {quiet2:?}");
+    assert!(quiet2.len() <= 3, "too many pairs without a stream: {quiet2:?}");
 }
 
 /// Binance still lists XMRUSDT (status BREAK) but its daily list leaves it
@@ -1433,4 +1634,160 @@ fn yahoo_charts_poll_every_ten_seconds() {
             errors[k].clone().unwrap_or_default(),
         );
     }
+}
+
+/// OANDA's own instruments and an HKD-quoted index — the kind of name the
+/// instrument mapping used to break on. Practice keys:
+///   OANDA_TOKEN=… OANDA_ACCOUNT=… cargo test -p opentern-data --test live -- --ignored oanda
+#[test]
+#[ignore]
+fn oanda_instruments_and_an_hkd_index() {
+    use opentern_data::provider::Provider;
+    let (Ok(token), Ok(account)) = (std::env::var("OANDA_TOKEN"), std::env::var("OANDA_ACCOUNT")) else {
+        println!("set OANDA_TOKEN and OANDA_ACCOUNT (the practice host)");
+        return;
+    };
+    let o = opentern_data::oanda::Oanda::new(&token, &account, false);
+    let list = o.instruments().unwrap();
+    println!("{} instruments, e.g. {:?}", list.len(), &list[..list.len().min(3)]);
+    assert!(list.len() > 10);
+    assert!(
+        list.iter()
+            .all(|s| s.id.starts_with("OANDA:") && !s.ticker().contains('_'))
+    );
+    assert!(list.iter().any(|s| s.kind == opentern_core::AssetKind::Forex));
+    // Not in a US practice account's list, but OANDA quotes it; HK33_HKD is
+    // seven letters, so the quote can't come from a table of common ones.
+    let idx = Symbol::bare("OANDA:HK33HKD");
+    let bars = o
+        .latest(&idx, Timeframe::parse("1D").unwrap(), 2)
+        .expect("HK33_HKD candles");
+    assert!(!bars.is_empty());
+}
+
+#[test]
+#[ignore]
+fn bitfinex_and_gemini_lists() {
+    let t = Instant::now();
+    let b = opentern_data::bitfinex::Bitfinex::default().symbols().unwrap();
+    println!("bitfinex: {} in {:.1}s", b.len(), t.elapsed().as_secs_f64());
+    for id in [
+        "BITFINEX:BTCUSD",
+        "BITFINEX:BTCUSDT",
+        "BITFINEX:AAVEUSD",
+        "BITFINEX:ETHBTC",
+    ] {
+        let s = b.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("{id} missing"));
+        println!("  {} {:?} {} tick {}", s.id, s.description, s.currency, s.tick_size);
+    }
+    let t = Instant::now();
+    let g = opentern_data::gemini::Gemini::default().symbols().unwrap();
+    println!("gemini: {} in {:.1}s", g.len(), t.elapsed().as_secs_f64());
+    for id in ["GEMINI:BTCUSD", "GEMINI:ETHUSD", "GEMINI:SOLUSD"] {
+        let s = g.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("{id} missing"));
+        println!("  {} {:?} {} tick {}", s.id, s.description, s.currency, s.tick_size);
+    }
+    let mut quotes: Vec<&str> = g.iter().map(|s| s.currency.as_str()).collect();
+    quotes.sort();
+    quotes.dedup();
+    println!("gemini quotes: {quotes:?}");
+}
+
+/// Open interest tickers (`…_OI`) from each exchange that has them: deep
+/// history from Bybit, a month from Binance, 1,440 bars from OKX, and only
+/// what's recorded from Hyperliquid. Bars run on without a break (each
+/// closes where the next opens), the forming one closes at the open
+/// interest now, months are made from days, and a chart opened through the
+/// hub gets bars and then live readings. An exchange this network can't
+/// reach (Jio blocks Binance's futures and OKX) is said and skipped.
+#[test]
+#[ignore]
+fn open_interest_from_each_exchange() {
+    use opentern_data::oi::OpenInterest;
+    use opentern_data::provider::{Error, Live, Provider};
+    let tf = |s: &str| Timeframe::parse(s).unwrap();
+    for id in [
+        "BYBIT:BTCUSDT.P_OI",
+        "BINANCE:BTCUSDT.P_OI",
+        "OKX:BTCUSDT.P_OI",
+        "HYPERLIQUID:BTCUSDC.P_OI",
+    ] {
+        let sym = Symbol::bare(id);
+        let p = OpenInterest::for_symbol(&sym).unwrap();
+        let five = match p.latest(&sym, tf("5m"), 600) {
+            Err(Error::Offline) => {
+                println!("{id}: unreachable from this network, skipped");
+                continue;
+            }
+            r => r.unwrap(),
+        };
+        let days = p.latest(&sym, tf("1D"), 3000).unwrap();
+        let months = p.latest(&sym, tf("1M"), 24).unwrap();
+        let mut live = None;
+        p.stream(&sym, tf("5m"), &mut |l| {
+            if let Live::Bar(b) = l {
+                live = Some(b);
+            }
+            false
+        })
+        .unwrap();
+        let live = live.expect("a reading");
+        println!(
+            "{id} ({}): 5m {} bars, 1D {} bars from {}, 1M {}, now {:.0}",
+            sym.currency,
+            five.len(),
+            days.len(),
+            days.first().map(|b| b.time).unwrap_or(0),
+            months.len(),
+            live.close
+        );
+        assert!(live.close > 0.0);
+        for bars in [&five, &days, &months] {
+            assert!(bars.windows(2).all(|w| w[0].time < w[1].time));
+            assert!(
+                bars.iter()
+                    .all(|b| b.low <= b.open.min(b.close) && b.high >= b.open.max(b.close))
+            );
+        }
+        if five.is_empty() && id.starts_with("OKX") {
+            // www.okx.com is blocked on some networks, and the hosts left
+            // answer this endpoint with an empty list.
+            println!("{id}: no history from the OKX host this network reaches");
+            continue;
+        }
+        if id.starts_with("HYPERLIQUID") {
+            // Nothing kept there: only the bar forming now.
+            assert!(five.len() <= 1 && days.len() <= 1);
+            continue;
+        }
+        // Each 5m bar closes where the next opens (no gaps at 5m).
+        let joined = five
+            .windows(2)
+            .filter(|w| w[1].time == w[0].time + 300_000)
+            .filter(|w| w[0].close == w[1].open)
+            .count();
+        assert!(joined + 5 >= five.len(), "{joined} of {}", five.len());
+        // The forming bar closes near the open interest now.
+        let last = five.last().unwrap();
+        assert!(
+            (last.close / live.close - 1.0).abs() < 0.02,
+            "{} vs {}",
+            last.close,
+            live.close
+        );
+        let want_days = match id.split(':').next().unwrap() {
+            "BYBIT" => 1500,
+            "OKX" => 1000,
+            _ => 25,
+        };
+        assert!(days.len() >= want_days, "{} days", days.len());
+        assert!(!months.is_empty());
+        // Paging back reaches older bars (Binance keeps a month only).
+        let older = p.before(&sym, tf("1h"), days[days.len() - 20].time, 200).unwrap();
+        assert!(!older.is_empty());
+        assert!(older.last().unwrap().time < days[days.len() - 20].time);
+    }
+    // Through the hub, as a chart: history, then live readings.
+    open(Symbol::bare("BYBIT:BTCUSDT.P_OI"), "4h", true);
+    open(Symbol::bare("HYPERLIQUID:ETHUSDC.P_OI"), "15m", true);
 }

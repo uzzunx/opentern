@@ -1316,11 +1316,12 @@ impl App {
                 };
                 if desc { o.reverse() } else { o }
             });
+            // Only the rows in view are drawn (a scan can list hundreds).
             egui::ScrollArea::vertical()
                 .id_salt("screener-rows")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for r in rows {
+                .show_rows(ui, row_h, rows.len(), |ui, range| {
+                    for r in &rows[range] {
                         let (rect, resp) = ui.allocate_exact_size(vec2(table_w, row_h), Sense::click());
                         ui.painter().rect_filled(
                             rect,
@@ -1366,7 +1367,7 @@ impl App {
                                     format!("{v:.2}")
                                 };
                                 let col = if f.pct() && v.is_finite() && *f != Field::Atr {
-                                    if v >= 0.0 { t.pos } else { t.neg }
+                                    if v >= 0.0 { t.up() } else { t.down() }
                                 } else {
                                     t.text
                                 };
@@ -1984,6 +1985,7 @@ mod tests {
                     high: c + 1.0,
                     low: c - 1.0,
                     close: c,
+                    quote_volume: None,
                     volume: 1000.0 + i as f64,
                 }
             })

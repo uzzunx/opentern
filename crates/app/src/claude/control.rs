@@ -353,12 +353,6 @@ impl App {
         })
     }
 
-    /// The active chart's plot width in points (a guess before it's drawn).
-    fn plot_width(&self) -> f32 {
-        let w = self.chart_ui.main_rect.width();
-        if w > 50.0 { w } else { 900.0 }
-    }
-
     /// How many bars fit across the plot at the current zoom.
     fn visible_bars(&self) -> f64 {
         (self.plot_width() / self.chart.view.bar_w) as f64
@@ -497,8 +491,8 @@ impl App {
                 }
                 let last = self.chart.last_index();
                 let span = self.visible_bars();
-                self.chart.view.right = (self.chart.view.right + n)
-                    .clamp((span * 0.1).min(last + 1.0), last + crate::chart::RIGHT_MARGIN * 4.0);
+                let max = self.chart.max_right(self.plot_width());
+                self.chart.view.right = (self.chart.view.right + n).clamp((span * 0.1).min(last), max);
                 text(self.view_note())
             }
             "zoom" => {
@@ -570,6 +564,9 @@ impl App {
                 {
                     p.scale.auto = v;
                 }
+                if let Some(v) = flag(a, "invert") {
+                    self.chart.invert = v;
+                }
                 if let Some(v) = flag(a, "price_only") {
                     let mut s = self.chart.style.clone();
                     s.price_only = v;
@@ -577,7 +574,7 @@ impl App {
                 }
                 self.chart.touch();
                 text(format!(
-                    "Scale: {}{}{}.",
+                    "Scale: {}{}{}{}.",
                     if self.chart.log {
                         "log"
                     } else if self.chart.percent {
@@ -594,7 +591,8 @@ impl App {
                         ", price chart only"
                     } else {
                         ""
-                    }
+                    },
+                    if self.chart.invert { ", inverted" } else { "" }
                 ))
             }
             "layout" => {
@@ -894,6 +892,7 @@ impl App {
             text: st(d, "text").to_string(),
             locked: flag(d, "locked").unwrap_or(false),
             hidden: false,
+            visible_on: None,
         })
     }
 
@@ -978,6 +977,7 @@ impl App {
                             "points": d.pts.iter().map(|p| json!({"time": iso(p.t), "price": p.p})).collect::<Vec<_>>(),
                             "text": d.text,
                             "hidden": d.hidden,
+                            "on_this_interval": d.shows_on(self.chart.tf),
                             "locked": d.locked,
                             "style": super::more::style_json(d),
                         })

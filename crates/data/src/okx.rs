@@ -4,14 +4,14 @@
 //! key needed. Perpetuals are `OKX:BTCUSDT.P` (OKX's `BTC-USDT-SWAP`).
 
 use crate::provider::{self, Error, Live, Provider, Result, num};
-use opentern_core::{AssetKind, Bar, Symbol, Timeframe, Unit};
+use opentern_core::{AssetKind, Bar, Follows, Symbol, Timeframe, Unit};
 use std::time::Duration;
 
 /// OKX's REST hosts: www is blocked on some networks; the others serve the
 /// same API. The first that answers is remembered.
 const HOSTS: [&str; 3] = ["https://www.okx.com", "https://app.okx.com", "https://my.okx.com"];
 static HOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const WS_HOST: &str = "ws.okx.com";
+pub(crate) const WS_HOST: &str = "ws.okx.com";
 const PAGE: usize = 100;
 
 pub struct Okx {
@@ -67,7 +67,8 @@ pub fn inst_id(sym: &Symbol) -> String {
 }
 
 /// A candle row; `vol` is the volume column: 5 for spot (the coin), 6 for
-/// swaps (5 counts contracts there; 6 is the coin).
+/// swaps (5 counts contracts there; 6 is the coin). Column 7 is the
+/// turnover in the quote currency, for both.
 fn row_at(r: &serde_json::Value, vol: usize) -> Option<Bar> {
     Some(Bar {
         time: num(r.get(0)?)? as i64,
@@ -75,6 +76,7 @@ fn row_at(r: &serde_json::Value, vol: usize) -> Option<Bar> {
         high: num(r.get(2)?)?,
         low: num(r.get(3)?)?,
         close: num(r.get(4)?)?,
+        quote_volume: r.get(7).and_then(num),
         volume: num(r.get(vol)?)?,
     })
 }
@@ -169,9 +171,16 @@ impl Okx {
                 if !matches!(quote, "USDT" | "USDC") {
                     return None;
                 }
+                // OKX's categories: 3 shares, 4 commodities, 5 currencies.
+                let follows = match s["instCategory"].as_str() {
+                    Some("3") => Some(Follows::Stock),
+                    Some("4") => Some(Follows::Commodity),
+                    Some("5") => Some(Follows::Forex),
+                    _ => None,
+                };
                 Some(Symbol {
                     id: format!("OKX:{base}{quote}.P"),
-                    description: format!("{base} / {quote} Perpetual"),
+                    description: opentern_core::perp_description(base, quote, follows),
                     kind: AssetKind::Crypto,
                     currency: quote.into(),
                     tick_size: num(&s["tickSz"]).filter(|x| *x > 0.0).unwrap_or(0.01),
@@ -238,8 +247,18 @@ impl Provider for Okx {
     }
 
     fn since(&self, sym: &Symbol, tf: Timeframe, start: i64) -> Result<Vec<Bar>> {
-        // Page back from now until the start is covered.
         let mut out = self.page(sym, tf, None)?;
+        // Fixed-length bars: the pages before are known, so asked at once.
+        if let (Some(ms), Some(first)) = (tf.millis(), out.first().map(|b| b.time))
+            && first > start
+        {
+            let n = ((first - start) / ms.max(1)) as usize + 1;
+            let older = self.before(sym, tf, first, n)?;
+            out.splice(0..0, older);
+            out.retain(|b| b.time >= start);
+            return Ok(out);
+        }
+        // Page back from now until the start is covered.
         while out.first().is_some_and(|b| b.time > start) {
             let first = out[0].time;
             let older = self.page(sym, tf, Some(first - 1))?;
@@ -253,7 +272,12 @@ impl Provider for Okx {
     }
 
     fn before(&self, sym: &Symbol, tf: Timeframe, end: i64, n: usize) -> Result<Vec<Bar>> {
-        provider::page_back(|end| self.page(sym, tf, Some(end)), end, n)
+        match tf.millis() {
+            // Each page is the 100 bars before a time: with bars of a fixed
+            // length, the pages' times are known and asked for at once.
+            Some(ms) => provider::page_back_at_once(|e| self.page(sym, tf, Some(e)), end, n, ms * PAGE as i64, PAGE),
+            None => provider::page_back(|end| self.page(sym, tf, Some(end)), end, n),
+        }
     }
 
     fn stream(&self, sym: &Symbol, tf: Timeframe, sink: &mut dyn FnMut(Live) -> bool) -> Result<()> {
@@ -299,6 +323,15 @@ mod tests {
         // Swaps: the coin's volume (column 6), not contracts (5).
         let swap = serde_json::json!({"arg":{"channel":"candle1H","instId":"BTC-USDT-SWAP"},"data":[["1700000000000","1","2","0.5","1.5","900","9","0","0"]]});
         assert_eq!(parse_ws_swap(&swap)[0].volume, 9.0);
+        // Turnover: the quote currency's column (7), on spot and swaps.
+        let swap = serde_json::json!({"arg":{"channel":"candle1H","instId":"BTC-USDT-SWAP"},"data":[["1700000000000","1","2","0.5","1.5","900","9","12.25","0"]]});
+        assert_eq!(parse_ws_swap(&swap)[0].quote_volume, Some(12.25));
+        let spot = parse_candles_at(
+            &serde_json::json!({"code":"0","data":[["1700000000000","1","2","0.5","1.5","9","13.5","13.5","1"]]}),
+            5,
+        )
+        .unwrap();
+        assert_eq!(spot[0].quote_volume, Some(13.5));
         assert_eq!(interval(Timeframe::parse("1D").unwrap()), Some("1Dutc"));
     }
 }

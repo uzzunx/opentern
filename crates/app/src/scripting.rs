@@ -15,7 +15,7 @@ use opentern_series::study::{
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lang {
     Python,
     Pine,
@@ -679,7 +679,11 @@ impl App {
                                         None => (StudyLook::defaults(m), None, true),
                                     };
                                     let want = restore.as_ref().map_or(0, |r| r.uid);
-                                    run.uid = Some(self.chart.add_instance_as(inst, look, pane, visible, want));
+                                    let uid = self.chart.add_instance_as(inst, look, pane, visible, want);
+                                    if restore.as_ref().is_some_and(|r| r.main) {
+                                        self.chart.set_pane(uid, 0);
+                                    }
+                                    run.uid = Some(uid);
                                 }
                             }
                         }
@@ -889,6 +893,7 @@ mod bar_time_tests {
             high: 1.0,
             low: 1.0,
             close: 1.0,
+            quote_volume: None,
             volume: 1.0,
         }];
         c.tf = Timeframe::parse("1D").unwrap();

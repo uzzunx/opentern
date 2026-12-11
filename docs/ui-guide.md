@@ -20,6 +20,8 @@ Everything is in `crates/app/src/widgets.rs` (imported as `w`). egui's
 | A dropdown | `w::combo(id).selected_text(..).show_ui(..)` with `w::option_value` rows |
 | A button with text | `w::primary`, `w::secondary`, or `w::button(ui, Kind::…, enabled, icon, label)` |
 | An icon button (toolbars, close ×) | `w::tool_button` (or `w::tool_button_look` on your own response) |
+| A top-bar button for a view that stays open until it's clicked again (Market overview, the heatmap) | `w::bar_toggle`: keeps its hover wash while on, so it reads as selected and as the way out |
+| Icon buttons at the right end of the top bar and the window buttons above them | `w::bar_square` (30 wide, `SQUARE_GAP` apart), so they stand in columns, Settings over the right rail; a plain `bar_button` sizes to its glyph and drifts a few points |
 | A text field / multi-line field | `w::field`, `w::area` |
 | A number with ↑/↓ steps | `w::number` |
 | A search box | `w::search_field` |
@@ -58,7 +60,10 @@ light/dark work.
 - Accent `t.accent` sparingly: the one thing that's on or selected. Fills under
   something selected: `t.accent_soft()` with `t.accent_ink()` on top.
 - Hover: `t.hover_wash()`. Edges: `t.edge()` / `t.border`.
-- Up/down/warning: `t.pos`, `t.neg`, `t.warn`. Errors are plain words in
+- Rising/falling, buy/sell, gains/losses: `t.up()` / `t.down()`, which follow
+  Settings → Up/down colours (red up flips them). Never `t.pos`/`t.neg` for
+  price direction.
+- Status (live, errors, delete) and warnings: `t.pos`, `t.neg`, `t.warn`. Errors are plain words in
   `t.warn` or `t.text2`, never a red stack trace.
 - A notification about something wrong *right now* (the proxy is down) is
   `App::notify_alert`: red-tinted card that stays until put away or cleared by
@@ -99,6 +104,11 @@ If you need a meaning that isn't here, look for where the app already shows it
   (they take all the height). Use fixed sizes.
 - A chart overlay that takes clicks must step aside for drawings, alert tags,
   paper orders and Bar Replay (see how `chart/ui.rs` combines `*_used` flags).
+- Bars, candles and columns go through `paint::BarPx`: whole pixels, a gap of
+  at least a pixel, the wick centred. Sizes rounded only in points look fine
+  at 2× and come apart at 125% and 150% (issue #53). A filled mesh with a
+  sloped edge and no line over it fades that edge over a pixel, as
+  `paint::band_quad` does; a bare mesh stair-steps.
 
 ## 8. Check it before you send it
 
@@ -123,5 +133,8 @@ state that's hard to reach, add a still for it.
 | #23 | A bell for price alerts → `ph::ALARM` (the bell means notifications) |
 | #27 | A plain 6 px box for a chart prompt → the floating-bar surface Bar Replay uses |
 | #27 | Times shown with ":00" seconds → seconds only when not zero |
+| #64 | Names made with `nt!` drawn as they are (English in every language) → `tr(name)` where they're drawn; `audit_untranslated` doesn't open menus, so check dropdowns by hand |
+| #65 | A unit after a number field in `t.text2` → `t.text3`, as the Screener's "bars" |
 | — | A long script name ran under its "Strategy" label (Indicators) → names stop before the label (`elide_to`), whole on hover |
 | — | Unticked checkboxes invisible in a menu (their edge matched the surface) → a `t.text3` edge in menus |
+| — | egui's `menu_button` for a nested menu (row out of line with the others, the menu as wide as the screen and opening on its far side) → `widgets::submenu` |

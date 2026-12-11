@@ -4,7 +4,7 @@
 //! (TradingView's name), served by the futures API (`fapi`).
 
 use crate::provider::{self, Error, Live, Provider, Result, num};
-use opentern_core::{AssetKind, Bar, Symbol, Timeframe};
+use opentern_core::{AssetKind, Bar, Follows, Symbol, Timeframe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Binance's REST hosts. `data-api.binance.vision` is Binance's public
@@ -39,7 +39,7 @@ impl Default for Binance {
 }
 
 /// "BINANCE:BTCUSDT" → "BTCUSDT"; "BINANCE:BTCUSDT.P" → "BTCUSDT".
-fn pair(sym: &Symbol) -> &str {
+pub(crate) fn pair(sym: &Symbol) -> &str {
     let t = sym.ticker();
     t.strip_suffix(".P").unwrap_or(t)
 }
@@ -139,6 +139,7 @@ pub(crate) fn parse_klines(v: &serde_json::Value) -> Result<Vec<Bar>> {
                 high: num(r.get(2)?)?,
                 low: num(r.get(3)?)?,
                 close: num(r.get(4)?)?,
+                quote_volume: r.get(7).and_then(num),
                 volume: num(r.get(5)?)?,
             })
         })
@@ -154,6 +155,7 @@ pub(crate) fn parse_ws_kline(v: &serde_json::Value) -> Option<Bar> {
         high: num(&k["h"])?,
         low: num(&k["l"])?,
         close: num(&k["c"])?,
+        quote_volume: num(&k["q"]),
         volume: num(&k["v"])?,
     })
 }
@@ -190,11 +192,25 @@ impl Binance {
             .ok_or_else(|| Error::Bad("Binance: unexpected futures list".into()))?;
         Ok(list
             .iter()
-            .filter(|s| s["contractType"] == "PERPETUAL" && s["status"] == "TRADING")
+            // Shares, commodities and currencies are `TRADIFI_PERPETUAL`.
+            .filter(|s| {
+                matches!(s["contractType"].as_str(), Some("PERPETUAL" | "TRADIFI_PERPETUAL"))
+                    && s["status"] == "TRADING"
+            })
             .filter_map(|s| {
                 let mut sym = listed(s)?;
                 sym.id.push_str(".P");
-                sym.description.push_str(" Perpetual");
+                let follows = match s["underlyingType"].as_str() {
+                    Some("EQUITY") => Some(Follows::Stock),
+                    Some("COMMODITY") => Some(Follows::Commodity),
+                    Some("FX") => Some(Follows::Forex),
+                    _ => None,
+                };
+                sym.description = opentern_core::perp_description(
+                    s["baseAsset"].as_str().unwrap_or_default(),
+                    s["quoteAsset"].as_str().unwrap_or_default(),
+                    follows,
+                );
                 Some(sym)
             })
             .collect())
@@ -368,29 +384,20 @@ impl Provider for Binance {
     }
 }
 
-/// Live last price and change since the daily open for many symbols, via
-/// one combined stream of daily klines.
-pub(crate) fn stream_quotes(pairs: &[String], sink: &mut dyn FnMut(Option<(String, f64, f64)>) -> bool) -> Result<()> {
-    let streams: Vec<String> = pairs.iter().map(|p| format!("{}@kline_1d", p.to_lowercase())).collect();
-    let path = format!("/stream?streams={}", streams.join("/"));
-    let (mut ws, _tcp) = websocket(&path)?;
-    let mut alive = provider::Alive::default();
-    loop {
-        let item = provider::read_text(&mut ws, &mut alive)?.and_then(|text| {
-            let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-            let k = &v["data"]["k"];
-            Some((k["s"].as_str()?.to_string(), num(&k["c"])?, num(&k["o"])?))
-        });
-        if !sink(item) {
-            let _ = ws.close(None);
-            return Ok(());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_quote_turnover_is_not_close_times_volume() {
+        let bars = parse_klines(&serde_json::json!([[1, "1", "4", "1", "3", "10", 2, "21.5"]])).unwrap();
+        assert_eq!(bars[0].quote_volume, Some(21.5));
+        assert_ne!(bars[0].quote_volume, Some(bars[0].volume * bars[0].close));
+        let live =
+            parse_ws_kline(&serde_json::json!({"k":{"t":1,"o":"1","h":"4","l":"1","c":"3","v":"10","q":"21.5"}}))
+                .unwrap();
+        assert_eq!(live.quote_volume, Some(21.5));
+    }
 
     #[test]
     fn parses_rest_klines() {

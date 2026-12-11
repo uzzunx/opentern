@@ -106,6 +106,7 @@ What the automated tests already check for every built-in:
 | Stochastic Momentum Index | `smi` | Oscillators | Ported (wave 2); Pine twin matches; awaiting TradingView export |
 | Time Weighted Average Price | `twap` | Trend | Ported (wave 2); Pine twin matches; awaiting TradingView export |
 | Trading Sessions | `sessions` | Trend | Ported (wave 2); Pine twin matches; awaiting TradingView export |
+| Forex Sessions | `fx_sessions` | Trend | Ours (issue #69): shades `FX_SESSIONS` (Sydney 07–16, Tokyo 09–18, London 08–17, New York 08–17, local time); the Calendar's session clock uses the same table and colours |
 | Trend Strength Index | `trend_strength` | Trend | Ported (wave 2); Pine twin matches; awaiting TradingView export |
 | Volatility Stop | `volatility_stop` | Volatility | Ported (wave 2); Pine twin matches; awaiting TradingView export |
 | Williams Fractals | `fractals` | Trend | Ported (wave 2); Pine twin matches; awaiting TradingView export |
@@ -140,10 +141,14 @@ in the editor.
   `ta.correlation(src, request.security(symbol, timeframe.period, src), length)`,
   defaults NASDAQ:GOOG, close, 20; lines at 1, 0, −1. Checked against a Pearson
   correlation worked out independently (`correlation_coefficient_is_built_in_and_right`).
+- Open Interest (`@opentern/open_interest.pine`, Volume): candles of the chart's
+  perpetual's `…_OI` ticker (a spot pair: the same exchange's perpetual; none
+  elsewhere), `format.volume`, its own pane (`open_interest_is_built_in`).
+  The data is in `docs/notes/data.md` → Open interest.
 
 Still to port:
 - Need data Opentern doesn't fetch yet: Advance/Decline Line and Ratio (market
-  breadth), Cumulative Volume Index (breadth), Open Interest (futures),
+  breadth), Cumulative Volume Index (breadth),
   Cumulative Volume Delta and Up/Down Volume (intrabar volume).
 - Not yet, to get exactly right: Technical Ratings (26 sub-ratings whose exact
   buy/sell rules need TradingView's source) and Bollinger Bars (how it colours and

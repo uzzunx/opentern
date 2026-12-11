@@ -36,8 +36,6 @@ pub enum Side {
 pub enum Unsupported {
     /// Stocks, forex, indices: no free public book.
     Market,
-    /// OKX perpetuals count contracts, not coins.
-    Contracts,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,6 +203,8 @@ pub(crate) fn fuzz_messages(v: &serde_json::Value) {
         "OKX:BTCUSDT",
         "COINBASE:BTCUSD",
         "KRAKEN:BTCUSD",
+        "BITFINEX:BTCUSD",
+        "GEMINI:BTCUSD",
         "HYPERLIQUID:BTCUSDC.P",
     ] {
         if let Ok(mut venue) = venues::for_symbol(&Symbol::bare(id)) {
@@ -514,9 +514,15 @@ fn run(sym: &Symbol, demo: bool, shared: &Shared, wake: &Wake) {
             return;
         }
     };
+    run_venue(venue.as_mut(), &mut st, shared, wake);
+}
+
+/// Keeps one exchange's book: sessions, resyncs and reconnects, until
+/// `shared` is stopped.
+fn run_venue(venue: &mut dyn Venue, st: &mut State, shared: &Shared, wake: &Wake) {
     let mut wait = Duration::from_secs(1);
     while !shared.stop.load(Ordering::Relaxed) {
-        match session(venue.as_mut(), &mut st, shared, wake) {
+        match session(venue, st, shared, wake) {
             Ok(()) => return,
             Err(Resync) => {
                 st.status = Status::Resyncing;

@@ -43,6 +43,12 @@ pub struct Workspaces {
     dragging: Option<usize>,
     /// Scroll the shown pill into sight (after a switch).
     reveal: bool,
+    /// The row's rect as last drawn: a watchlist symbol dropped there
+    /// opens in a new workspace.
+    pub(crate) bar: egui::Rect,
+    /// The ticker of a watchlist symbol dragged over the row, and the pass
+    /// it was seen in: the row shows the workspace it would open.
+    pub(crate) incoming: Option<(String, u64)>,
 }
 
 impl Default for Workspaces {
@@ -55,6 +61,8 @@ impl Default for Workspaces {
             renaming: None,
             dragging: None,
             reveal: true,
+            bar: egui::Rect::NOTHING,
+            incoming: None,
         }
     }
 }
@@ -183,6 +191,20 @@ impl App {
     /// active chart's interval, with volume) and symbol search open to
     /// fill it.
     pub fn new_workspace(&mut self) {
+        self.add_blank_workspace();
+        self.modal = Some(crate::dialogs::Modal::Symbol(crate::dialogs::SymbolSearch::new("")));
+    }
+
+    /// A new workspace at the end of the row with `symbol`'s chart (a
+    /// watchlist row's Open in new workspace); the one shown before keeps
+    /// its charts.
+    pub fn open_in_new_workspace(&mut self, symbol: opentern_core::Symbol) {
+        self.add_blank_workspace();
+        self.open_symbol(symbol);
+    }
+
+    /// Adds and shows a workspace with one blank chart.
+    fn add_blank_workspace(&mut self) {
         let mut c = crate::chart::Chart::new(0, opentern_core::Symbol::bare(""), self.chart.tf);
         // It looks like workspace 1's main chart (colours, background, grid,
         // scales); changed in this workspace later, it keeps its own.
@@ -199,6 +221,7 @@ impl App {
             active: 0,
             cells: None,
             charts: vec![c.state()],
+            windows: Vec::new(),
         };
         self.insert_workspace(
             self.ws.list.len(),
@@ -207,7 +230,6 @@ impl App {
                 saved: Some(layout),
             },
         );
-        self.modal = Some(crate::dialogs::Modal::Symbol(crate::dialogs::SymbolSearch::new("")));
     }
 
     /// A copy of workspace `i` (all its charts), right after it.
@@ -414,6 +436,20 @@ impl App {
     /// The row above the top bar.
     pub(crate) fn workspace_bar(&mut self, ui: &mut Ui, t: &Theme) {
         let n = self.ws.list.len();
+        // The whole row, its side margins too, takes a dropped symbol.
+        self.ws.bar = ui.max_rect().expand2(vec2(10.0, 0.0));
+        // Set by the watchlist, drawn after this row: last pass's, while
+        // the drag goes on.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let incoming = self
+            .ws
+            .incoming
+            .as_ref()
+            .filter(|(_, seen)| seen + 2 >= pass)
+            .map(|(s, _)| s.clone());
+        // What a press must reach rather than move the window (macOS:
+        // the row sits in the titlebar; `titlebar_drag`).
+        let mut solid: Vec<egui::Rect> = Vec::new();
         let mut switch = None;
         let mut close = None;
         let mut close_others = None;
@@ -425,12 +461,21 @@ impl App {
         let mut cur_rect = None;
         // The app's buttons at the right (laid out first, so the pills only
         // get what's left), the pills from the left.
-        let compact = ui.available_width() < 1240.0;
+        // Windows and Linux: the row is the title bar (`titlebar.rs`). Its
+        // empty part moves the window: laid down first, under the pills.
+        let own = self.own_titlebar && crate::titlebar::shown(ui.ctx());
+        if own {
+            crate::titlebar::drag_area(ui, ui.max_rect(), self.titlebar_drag);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            self.app_buttons(ui, t, compact);
-            w::vdivider(ui, t);
+            if own {
+                crate::titlebar::buttons(ui, t);
+                solid.push(ui.min_rect());
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                // Room for the window buttons (macOS, while windowed).
+                ui.add_space(traffic_lights_room(ui.ctx()));
                 // More pills than room: they scroll sideways (the wheel
                 // too), and the shown one is kept in sight.
                 let reveal = std::mem::take(&mut self.ws.reveal);
@@ -463,6 +508,7 @@ impl App {
                                         .x
                                         .max(48.0);
                                     let (pr, _) = ui.allocate_exact_size(vec2(tw + 41.0, 24.0), Sense::hover());
+                                    solid.push(pr.intersect(ui.clip_rect()));
                                     let p = ui.painter();
                                     p.rect_filled(pr, CornerRadius::same(7), t.accent_soft());
                                     p.rect_stroke(
@@ -518,6 +564,7 @@ impl App {
                                     .x;
                                 let (r, resp) =
                                     ui.allocate_exact_size(vec2(text_w + 35.0, 24.0), Sense::click_and_drag());
+                                solid.push(r.intersect(ui.clip_rect()));
                                 if on {
                                     cur_rect = Some(r);
                                 }
@@ -622,8 +669,16 @@ impl App {
                                     }
                                 });
                             }
+                            // A watchlist symbol held over the row: the
+                            // workspace it opens, at the end, as if shown.
+                            if let Some(ticker) = &incoming {
+                                let r = incoming_pill(ui, t, n + 1, ticker);
+                                ui.scroll_to_rect(r.with_max_x(r.right() + 34.0), None);
+                            }
                             let tip = self.keys.tip(tr("New workspace"), Action::NewWorkspace);
-                            if w::tool_button(ui, t, ph::PLUS, &tip, false, 24.0).clicked() {
+                            let plus = w::tool_button(ui, t, ph::PLUS, &tip, false, 24.0);
+                            solid.push(plus.rect.intersect(ui.clip_rect()));
+                            if plus.clicked() {
                                 self.new_workspace();
                             }
                             if reveal && let Some(r) = cur_rect {
@@ -634,6 +689,15 @@ impl App {
                     });
             });
         });
+        // Chosen before a press and kept until release, so a pill dragged
+        // across a gap still reorders, and a window drag over a pill still
+        // moves the window. A menu or dialog over the row takes its presses.
+        if !ui.input(|i| i.pointer.any_down()) {
+            let ctx = ui.ctx();
+            self.titlebar_drag = !ctx.pointer_hover_pos().is_some_and(|p| {
+                solid.iter().any(|r| r.contains(p)) || ctx.layer_id_at(p).is_some_and(|l| l != ui.layer_id())
+            });
+        }
         // Where a dragged pill would land: a short accent bar in the gap.
         if let (Some(from), Some(p)) = (self.ws.dragging, pointer) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -663,9 +727,57 @@ impl App {
     }
 }
 
+/// The pill of the workspace a dragged watchlist symbol would open: the
+/// shown pill's look with a ring, numbered `number`.
+fn incoming_pill(ui: &mut Ui, t: &Theme, number: usize, ticker: &str) -> egui::Rect {
+    let font = theme::medium(12.5);
+    let tw = ui
+        .painter()
+        .layout_no_wrap(ticker.to_string(), font.clone(), t.text)
+        .size()
+        .x;
+    let (r, _) = ui.allocate_exact_size(vec2(tw + 35.0, 24.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(7), t.accent_soft());
+    p.rect_stroke(
+        r,
+        CornerRadius::same(7),
+        Stroke::new(1.0, t.accent.gamma_multiply(0.7)),
+        egui::StrokeKind::Inside,
+    );
+    let k = egui::Rect::from_min_size(pos2(r.left() + 4.0, r.center().y - 8.5), vec2(17.0, 17.0));
+    p.rect_filled(k, CornerRadius::same(5), t.accent);
+    p.text(
+        k.center(),
+        Align2::CENTER_CENTER,
+        number.to_string(),
+        theme::semibold(10.5),
+        t.on_accent,
+    );
+    p.text(
+        pos2(k.right() + 7.0, r.center().y),
+        Align2::LEFT_CENTER,
+        ticker,
+        font,
+        t.accent,
+    );
+    r
+}
+
+/// Room left of the pills for macOS's window buttons, which sit over the
+/// row while windowed (they span about 70 of the system's points, whatever
+/// egui's zoom). None in fullscreen or elsewhere.
+fn traffic_lights_room(ctx: &egui::Context) -> f32 {
+    if cfg!(target_os = "macos") && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+        (80.0 / ctx.zoom_factor() - 10.0).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// The place a pill dragged from `from` lands with the pointer at `x`:
 /// how many of the other pills' middles are left of it.
-fn drop_index(centres: &[f32], from: usize, x: f32) -> usize {
+pub(crate) fn drop_index(centres: &[f32], from: usize, x: f32) -> usize {
     centres
         .iter()
         .enumerate()
@@ -675,7 +787,7 @@ fn drop_index(centres: &[f32], from: usize, x: f32) -> usize {
 
 /// Where to draw the drop mark for place `to`: between the pills that
 /// would be either side of it.
-fn gap_x(centres: &[f32], to: usize, from: usize) -> f32 {
+pub(crate) fn gap_x(centres: &[f32], to: usize, from: usize) -> f32 {
     let others: Vec<f32> = centres
         .iter()
         .enumerate()
@@ -704,6 +816,7 @@ mod tests {
                 active: 0,
                 cells: None,
                 charts: Vec::new(),
+                windows: Vec::new(),
             }),
         );
         let j = serde_json::to_string(&one).unwrap();

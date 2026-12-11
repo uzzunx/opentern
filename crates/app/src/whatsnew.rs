@@ -33,6 +33,275 @@ pub struct Notes {
 /// changed and why it helps, not how it works.
 pub const RELEASES: &[Notes] = &[
     Notes {
+        version: "0.3.21",
+        items: &[
+            Item {
+                icon: ph::CHART_BAR,
+                title: nt!("Open interest"),
+                body: nt!(
+                    "Every perpetual on Binance, Bybit, OKX and Hyperliquid has an open interest ticker, as on TradingView. Search for \"BTC OI\", or add the Open Interest indicator."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::ARROWS_DOWN_UP,
+                title: nt!("Invert scale"),
+                body: nt!("Turn the price scale upside down from its right-click menu, or with Alt I."),
+                image: None,
+            },
+            Item {
+                icon: ph::MAGNET,
+                title: nt!("Shift and Ctrl while drawing"),
+                body: nt!(
+                    "Hold Shift for straight lines, and Ctrl (Cmd on a Mac) to flip the magnet for a moment. Change both in Settings → Keyboard shortcuts."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::ARROW_CIRCLE_UP,
+                title: nt!("Update checks while it's open"),
+                body: nt!("Opentern now looks for a new release every 6 hours, not only when it starts."),
+                image: None,
+            },
+        ],
+    },
+    Notes {
+        version: "0.3.20",
+        items: &[
+            Item {
+                icon: ph::CLOCK,
+                title: nt!("Trading sessions"),
+                body: nt!(
+                    "The Calendar shows a 24-hour clock of the forex sessions and your markets, with how long each has left. Tick Show in the status bar to see the open ones beside the clock."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::STACK,
+                title: nt!("Move an indicator to another pane"),
+                body: nt!("An indicator's ⋯ menu has Move to: the pane above or below, a new pane, or the main chart."),
+                image: None,
+            },
+            Item {
+                icon: ph::LIGHTNING,
+                title: nt!("Smoother symbol switching"),
+                body: nt!(
+                    "Switching symbols no longer reconnects your whole watchlist, so exchanges don't block you and prices keep streaming."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::CURRENCY_BTC,
+                title: nt!("Bitfinex and Gemini"),
+                body: nt!("Two more crypto exchanges, free and live: charts, watchlist prices, alerts and order flow."),
+                image: None,
+            },
+            Item {
+                icon: ph::CLOUD_ARROW_UP,
+                title: nt!("Routine backups"),
+                body: nt!(
+                    "Settings → Export and import → Backup saves everything to a folder daily, weekly or monthly. Pick one that syncs online."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::ARROWS_LEFT_RIGHT,
+                title: nt!("Reorder your watchlists"),
+                body: nt!("Drag a list's tab to a new place, or right-click it and pick Move left or Move right."),
+                image: None,
+            },
+            Item {
+                icon: ph::EYE_SLASH,
+                title: nt!("Hide a strategy's lines"),
+                body: nt!(
+                    "Strategy settings → Style can turn off the trade links and the position's average price line."
+                ),
+                image: None,
+            },
+        ],
+    },
+    Notes {
+        version: "0.3.19",
+        items: &[
+            Item {
+                icon: ph::BROWSERS,
+                title: nt!("Our own title bar"),
+                body: nt!(
+                    "On Windows and Linux, the workspace tabs sit where the system's title bar was, with minimize, maximize and close at their right."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::ARROW_SQUARE_OUT,
+                title: nt!("Open a symbol in a new workspace"),
+                body: nt!(
+                    "Right-click a watchlist row and pick Open in new workspace, or drag the row onto the workspace tabs."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::PENCIL_SIMPLE_LINE,
+                title: nt!("Two years of empty chart ahead"),
+                body: nt!(
+                    "Scroll past the latest candle to draw in about two years of empty space, with its dates on the time axis."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::ARROWS_OUT_LINE_VERTICAL,
+                title: nt!("Chart margins"),
+                body: nt!(
+                    "Chart settings → Canvas sets the space above and below the prices, and the empty bars after the latest candle."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::CHART_BAR,
+                title: nt!("Turnover on the Volume indicator"),
+                body: nt!(
+                    "Turn on Show turnover in its settings to see how much money traded, not just how many shares or coins."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::ARROWS_DOWN_UP,
+                title: nt!("Red up, green down"),
+                body: nt!(
+                    "Settings → General → Up/down colours flips them across the app, as many Asian markets show them."
+                ),
+                image: None,
+            },
+        ],
+    },
+    Notes {
+        version: "0.3.18",
+        items: &[
+            Item {
+                icon: ph::BELL_RINGING,
+                title: nt!("Alert sounds of their own"),
+                body: nt!(
+                    "Pick a tone, how many times it plays and how loud in Settings → Notifications. It works even with notifications off, and closing the alert's card stops it."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::DEVICES,
+                title: nt!("Send to a nearby device"),
+                body: nt!(
+                    "Settings → Export and import shows the Opentern apps near you. Pair once, then click one to send your workspace, no code needed."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::FUNNEL,
+                title: nt!("Filters in symbol search"),
+                body: nt!(
+                    "Pick exchanges, and Spot or Perpetual for coins, beside the tabs. Search remembers them for next time."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::MAGNIFYING_GLASS_PLUS,
+                title: nt!("Bar magnifier for strategies"),
+                body: nt!(
+                    "Turn on Bar magnifier in a strategy's Properties and its stops and limits fill along the smaller bars inside each bar, as on TradingView."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::WARNING_CIRCLE,
+                title: nt!("Why an alert didn't arrive"),
+                body: nt!(
+                    "When a webhook, Telegram message or email doesn't go through, the alert's row says why until it works again."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::CHECK_CIRCLE,
+                title: nt!("Closer to TradingView"),
+                body: nt!(
+                    "Pine functions in loops, one-cancels-the-other orders and Heikin Ashi fills match TradingView, and alerts no longer fire on a late price."
+                ),
+                image: None,
+            },
+        ],
+    },
+    Notes {
+        version: "0.3.17",
+        items: &[
+            Item {
+                icon: ph::PERCENT,
+                title: nt!("Alerts on moves and watchlists"),
+                body: nt!(
+                    "Get an alert when a price moves by a percentage within a few bars, or set one alert on every symbol in a watchlist. Pick Change in % or Every symbol in."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::BROWSERS,
+                title: nt!("Charts in their own windows"),
+                body: nt!(
+                    "Right-click a chart and pick Open in new window to put it on another monitor. It's saved with the layout."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::BUG,
+                title: nt!("A debugger for Pine"),
+                body: nt!(
+                    "The bug button beside Run steps your script through the bars and shows every variable's value on each one."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::MAGIC_WAND,
+                title: nt!("Completions in the Script Editor"),
+                body: nt!(
+                    "As you type, a list shows the language's built-ins and your script's own names. Enter or Tab takes one."
+                ),
+                image: None,
+            },
+            Item {
+                icon: crate::widgets::FLAG_ICON,
+                title: nt!("Flags in watchlists"),
+                body: nt!(
+                    "Click a row's left edge to flag a symbol in one of seven colours. Each colour is a list of its own."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::EYE,
+                title: nt!("Drawings on the intervals you pick"),
+                body: nt!(
+                    "The eye in a drawing's toolbar shows it only on some intervals, so a zone drawn on 4h stays off the 15-minute chart."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::GAUGE,
+                title: nt!("Smoother and lighter"),
+                body: nt!(
+                    "Long histories, lists and chats no longer stutter, streaming prices cost less, and alerts fire on time while the window is minimized."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::PLUGS,
+                title: nt!("Your broker's symbols in search"),
+                body: nt!(
+                    "With an OANDA key, every instrument your account trades is in search. IBKR finds stocks outside the US too, and Settings → Data providers says when a key doesn't work."
+                ),
+                image: None,
+            },
+            Item {
+                icon: ph::POWER,
+                title: nt!("Open at startup"),
+                body: nt!("Opentern can open when your computer starts: Settings → General → Startup."),
+                image: None,
+            },
+        ],
+    },
+    Notes {
         version: "0.3.16",
         items: &[
             Item {
@@ -609,7 +878,7 @@ pub const RELEASES: &[Notes] = &[
                 image: None,
             },
             Item {
-                icon: ph::FLAG,
+                icon: crate::widgets::FLAG_ICON,
                 title: "Flags for currency pairs",
                 body: "USD/INR, EUR/USD and other forex pairs show both countries' flags.",
                 image: None,
@@ -1209,13 +1478,7 @@ fn point(c: &mut Card, ui: &mut Ui, t: &Theme, key: (usize, usize), item: &Item,
             CornerRadius::same(11),
             t.tint(t.accent, if t.dark { 0.16 } else { 0.1 }),
         );
-        p.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            item.icon,
-            theme::regular(17.0),
-            t.accent,
-        );
+        crate::widgets::paint_icon(p, r.center(), item.icon, 17.0, t.accent);
         ui.add_space(text_x - 36.0 - ui.spacing().item_spacing.x);
         ui.vertical(|ui| {
             ui.set_width(width - text_x);

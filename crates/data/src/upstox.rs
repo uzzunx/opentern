@@ -103,6 +103,7 @@ pub(crate) fn parse_candles(v: &serde_json::Value, daily: bool) -> Result<Vec<Ba
                 high: num(r.get(2)?)?,
                 low: num(r.get(3)?)?,
                 close: num(r.get(4)?)?,
+                quote_volume: None,
                 volume: num(r.get(5)?).unwrap_or(0.0),
             })
         })
@@ -143,6 +144,11 @@ impl Upstox {
             url,
             &[("Authorization", &auth), ("Accept", "application/json")],
         )
+    }
+
+    /// One cheap request that needs the token (`check`).
+    pub fn check(&self) -> Result<()> {
+        self.get(&format!("{API}/v2/user/profile")).map(|_| ())
     }
 
     /// The Upstox key for a symbol (downloading the instrument list once).

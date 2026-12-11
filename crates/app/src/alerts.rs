@@ -2,17 +2,20 @@
 //! symbol is on the chart, for price alerts), fired into the Alerts log, a
 //! toast, and the channels the alert asks for. Desktop notifications,
 //! webhooks, Telegram and email are sent from a background thread, so a
-//! slow network never stalls a frame. The Telegram bot token and the email
-//! password live in the OS keychain; the rest in settings.
+//! slow network never stalls a frame, and each says back whether it worked
+//! (a failure shows on the alert's row, issue #44). The sound is
+//! Opentern's own (`sound.rs`), apart from the notification. The Telegram
+//! bot token and the email password live in the OS keychain; the rest in
+//! settings (Settings → Notifications).
 
 use crate::app::App;
 use crate::chart::draw::Tool;
 use crate::i18n::{msg, nt, tr, trc, trf, trm};
 use crate::theme::{self, Theme};
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Align, Align2, CornerRadius, Layout, Sense, Ui, pos2, vec2};
 use opentern_core::Timeframe;
-use opentern_engine::alerts::{Alert, Condition, Freq, Watch};
+use opentern_engine::alerts::{Alert, Condition, Failure, Freq, Watch};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -78,24 +81,54 @@ pub struct Fired {
 
 /// What the delivery thread sends.
 pub struct Delivery {
+    pub alert_id: i64,
     pub title: String,
     pub body: String,
     pub notify: bool,
-    pub sound: bool,
+    /// The alert's sound, when it has Sound on.
+    pub sound: Option<crate::sound::Spec>,
+    /// Sent by the background helper: Opentern's window is closed.
+    pub away: bool,
     pub webhook: String,
+    pub telegram: bool,
     pub telegram_chat: Option<String>,
+    pub email_on: bool,
     pub email: Option<EmailTo>,
+}
+
+/// How one way of telling the person went.
+pub struct Report {
+    pub alert_id: i64,
+    /// "Notification", "Sound", "Webhook", "Telegram" or "Email".
+    pub channel: &'static str,
+    /// Short and plain, with no URL, token or password in it.
+    pub error: Option<String>,
+}
+
+/// An alert that fired: its place in the list, a script's message (else
+/// empty), and for a watchlist alert the symbol it fired on.
+pub struct Hit {
+    pub i: usize,
+    pub message: String,
+    pub symbol: Option<String>,
 }
 
 pub struct Alerts {
     pub list: Vec<(Alert, Watch)>,
     pub log: Vec<Fired>,
-    /// Last values fed per alert (only new values are fed).
-    fed: HashMap<i64, (f64, f64, i64)>,
-    /// Script alerts already seen, per alert: (bar time, message).
-    seen: HashMap<i64, HashSet<(i64, String)>>,
+    /// Last values fed per alert and symbol (only new values are fed).
+    fed: HashMap<(i64, String), (f64, f64, i64)>,
+    /// A watchlist alert's memory for each of its symbols (the list's own
+    /// `Watch` is for single-symbol alerts).
+    subs: HashMap<(i64, String), Watch>,
+    /// Script alerts already seen, per alert and symbol: (bar time, message).
+    seen: HashMap<(i64, String), HashSet<(i64, String)>>,
     tx: Option<Sender<Delivery>>,
     delivery: Option<std::thread::JoinHandle<()>>,
+    /// What the delivery thread says back.
+    reports: Option<Receiver<Report>>,
+    /// The background helper is sending (the window is closed).
+    pub away: bool,
     /// Alerts whose symbol or study isn't on the chart.
     pub watcher: crate::watcher::Watcher,
     /// The Alerts panel shows what fired instead of the alerts.
@@ -106,33 +139,90 @@ pub fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+type Deliverer = (Sender<Delivery>, Receiver<Report>, std::thread::JoinHandle<()>);
+
+/// The delivery thread, handed over when the window closed.
+static SENDING: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Waits, up to `limit`, for alerts still being sent when the window
+/// closed, so closing it right after one fires doesn't cut off its email,
+/// Telegram message or webhook (issue #70). Called once the window is gone.
+pub fn finish_sending(limit: std::time::Duration) {
+    let Some(h) = SENDING.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let end = std::time::Instant::now() + limit;
+    while !h.is_finished() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if h.is_finished() {
+        let _ = h.join();
+    }
+}
+
 /// Starts the delivery thread (nothing is sent in headless runs).
-fn deliverer() -> Option<(Sender<Delivery>, std::thread::JoinHandle<()>)> {
+fn deliverer() -> Option<Deliverer> {
     if std::env::var_os("OPENTERN_HEADLESS").is_some() {
         return None;
     }
     let (tx, rx) = unbounded::<Delivery>();
+    let (report_tx, report_rx) = unbounded::<Report>();
     let handle = std::thread::Builder::new()
         .name("alert-delivery".into())
         .spawn(move || {
             for d in rx {
-                deliver(&d);
+                for r in deliver(&d) {
+                    let _ = report_tx.send(r);
+                }
             }
         })
         .ok()?;
-    Some((tx, handle))
+    Some((tx, report_rx, handle))
 }
 
-fn deliver(d: &Delivery) {
-    if d.notify {
-        let mut n = notify_rust::Notification::new();
-        n.summary(&d.title).body(&d.body).appname("Opentern");
-        if d.sound {
-            n.sound_name("message-new-instant");
-        }
-        if let Err(e) = n.show() {
-            crate::diag::crumb(format!("desktop notification failed: {e}"));
-        }
+/// A reason short enough for a row: its first line, clipped.
+fn clip(s: &str) -> String {
+    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() > 80 {
+        format!("{}…", line.chars().take(79).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+/// Why a request failed, in a few words.
+fn http_reason(e: &ureq::Error) -> String {
+    use ureq::Error as E;
+    match e {
+        E::StatusCode(n) => format!("HTTP {n}"),
+        E::Timeout(_) => nt!("Timed out").into(),
+        E::HostNotFound => nt!("Host not found").into(),
+        E::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => nt!("Connection refused").into(),
+        E::Io(io) if io.kind() == std::io::ErrorKind::TimedOut => nt!("Timed out").into(),
+        E::ConnectionFailed | E::Io(_) => nt!("Couldn't connect").into(),
+        _ if e.to_string().to_lowercase().contains("tls") => nt!("Secure connection failed").into(),
+        _ => nt!("Couldn't send").into(),
+    }
+}
+
+fn deliver(d: &Delivery) -> Vec<Report> {
+    let mut out = Vec::new();
+    let mut tell = |channel: &'static str, r: Result<(), String>| {
+        out.push(Report {
+            alert_id: d.alert_id,
+            channel,
+            error: r.err(),
+        })
+    };
+    if let Some(spec) = d.sound {
+        crate::sound::ring(d.alert_id, spec);
+        tell("Sound", crate::sound::problem().map_or(Ok(()), Err));
+    }
+    // Away and ringing until stopped: a notification to clear it with,
+    // even with notifications off for this alert.
+    let until = d.sound.is_some_and(|s| s.repeat == crate::sound::Repeat::Until);
+    if d.notify || (d.away && until) {
+        tell("Notification", show_notification(d));
     }
     if !d.webhook.trim().is_empty() {
         let json = serde_json::from_str::<serde_json::Value>(&d.body).is_ok();
@@ -148,38 +238,204 @@ fn deliver(d: &Delivery) {
             )
             .send(&d.body);
         // The URL may hold a secret: say which host failed, not the URL.
-        if let Err(e) = r {
+        if let Err(e) = &r {
             let host = d.webhook.split('/').nth(2).unwrap_or("webhook");
             crate::diag::crumb(format!("webhook to {host} failed: {e}"));
         }
+        tell("Webhook", r.map(|_| ()).map_err(|e| http_reason(&e)));
     }
-    if let Some(chat) = &d.telegram_chat {
-        match opentern_core::secrets::get(TELEGRAM_TOKEN).ok_or(()) {
-            Ok(token) => {
-                let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-                let text = format!("{}\n{}", d.title, d.body);
-                if let Err(e) = opentern_core::net::agent()
-                    .post(&url)
-                    .send_form([("chat_id", chat.as_str()), ("text", text.as_str())])
-                {
-                    // Never log the URL (it holds the token).
-                    let msg = e.to_string().replace(&token, "…");
-                    crate::diag::crumb(format!("telegram failed: {msg}"));
-                }
-            }
-            Err(_) => crate::diag::crumb("telegram: no bot token in the keychain"),
+    if d.telegram {
+        tell("Telegram", send_telegram(d));
+    }
+    if d.email_on {
+        let r = match (&d.email, opentern_core::secrets::get(EMAIL_PASSWORD)) {
+            (Some(e), Some(pw)) => send_email(e, &pw, &d.title, &d.body).map_err(|err| {
+                let err = err.replace(&pw, "…");
+                crate::diag::crumb(format!("email to {} failed: {err}", e.host));
+                clip(&err)
+            }),
+            _ => Err(nt!("Not set up").into()),
+        };
+        tell("Email", r);
+    }
+    out
+}
+
+fn send_telegram(d: &Delivery) -> Result<(), String> {
+    telegram_send(d.telegram_chat.as_deref(), &format!("{}\n{}", d.title, d.body))
+}
+
+/// Sends a Telegram message with the bot in the keychain.
+pub(crate) fn telegram_send(chat: Option<&str>, text: &str) -> Result<(), String> {
+    let (Some(chat), Some(token)) = (chat, opentern_core::secrets::get(TELEGRAM_TOKEN)) else {
+        return Err(nt!("Not set up").into());
+    };
+    let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    let r = opentern_core::net::agent()
+        .post(&url)
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .send_form([("chat_id", chat), ("text", text)]);
+    match r {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        // Telegram says why ("Bad Request: chat not found").
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            let why = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["description"].as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            let why = clip(&why.replace(&token, "…"));
+            crate::diag::crumb(format!("telegram failed: {why}"));
+            Err(why)
+        }
+        Err(e) => {
+            // Never log the URL (it holds the token).
+            crate::diag::crumb(format!("telegram failed: {}", e.to_string().replace(&token, "…")));
+            Err(http_reason(&e))
         }
     }
-    if let Some(e) = &d.email {
-        match opentern_core::secrets::get(EMAIL_PASSWORD) {
-            Some(pw) => {
-                if let Err(err) = send_email(e, &pw, &d.title, &d.body) {
-                    crate::diag::crumb(format!("email to {} failed: {}", e.host, err.replace(&pw, "…")));
-                }
-            }
-            None => crate::diag::crumb("email: no password in the keychain"),
+}
+
+/// The desktop notification. One for an alert that rings is cleared to
+/// stop the sound: then it also stays up until cleared, when the window is
+/// closed (Windows' reminder toast, a Linux notification that never
+/// expires; macOS keeps it in Notification Center).
+#[cfg(not(any(windows, target_os = "macos")))]
+fn show_notification(d: &Delivery) -> Result<(), String> {
+    let mut n = notify_rust::Notification::new();
+    n.summary(&d.title).body(&d.body).appname("Opentern");
+    {
+        if d.away && d.sound.is_some() {
+            n.urgency(notify_rust::Urgency::Critical);
+            n.timeout(notify_rust::Timeout::Never);
+        }
+        if d.sound.is_some() {
+            // Shown and watched on its own thread: waiting for it to close
+            // mustn't hold up the next alert.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let key = d.alert_id;
+            std::thread::Builder::new()
+                .name("alert-notification".into())
+                .spawn(move || match n.show() {
+                    Ok(handle) => {
+                        let _ = tx.send(Ok(()));
+                        handle.on_close(move |reason: notify_rust::CloseReason| {
+                            if matches!(
+                                reason,
+                                notify_rust::CloseReason::Dismissed | notify_rust::CloseReason::CloseAction
+                            ) {
+                                crate::sound::stop(key);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            return rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| Err(nt!("Timed out").into()))
+                .map_err(|e| {
+                    crate::diag::crumb(format!("desktop notification failed: {e}"));
+                    clip(&e)
+                });
         }
     }
+    n.show().map(|_| ()).map_err(|e| {
+        crate::diag::crumb(format!("desktop notification failed: {e}"));
+        clip(&e.to_string())
+    })
+}
+
+/// macOS: sent in Opentern's name (the library's own fallback is Finder,
+/// so a click opened Finder). One for a ringing alert has a Stop button
+/// and is watched: a click, Stop, or clearing it from Notification Center
+/// stops the sound (the library sees it go from the delivered list). That
+/// needs the main thread's run loop turning: the app's does; the
+/// background helper keeps its own turning (`daemon::run`).
+#[cfg(target_os = "macos")]
+fn show_notification(d: &Delivery) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    static SENDER: std::sync::Once = std::sync::Once::new();
+    SENDER.call_once(|| {
+        let bundled = std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"));
+        if bundled {
+            let _ = mac_notification_sys::set_application("io.github.ahaan-shah.opentern");
+        }
+    });
+    if d.sound.is_none() {
+        let mut n = notify_rust::Notification::new();
+        n.summary(&d.title).body(&d.body).appname("Opentern");
+        return n.show().map(|_| ()).map_err(|e| {
+            crate::diag::crumb(format!("desktop notification failed: {e}"));
+            clip(&e.to_string())
+        });
+    }
+    let (title, body, key, stop) = (d.title.clone(), d.body.clone(), d.alert_id, tr("Stop").to_string());
+    std::thread::Builder::new()
+        .name("alert-notification".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let r = mac_notification_sys::Notification::new()
+                .title(&title)
+                .message(&body)
+                .close_button(&stop)
+                .wait_for_click(true)
+                .send();
+            match r {
+                // Gone at once: never shown (notifications off for Opentern),
+                // so nothing could be cleared. The ring ends on its own.
+                Ok(mac_notification_sys::NotificationResponse::None) if started.elapsed() < Duration::from_secs(3) => {
+                    crate::diag::crumb("desktop notification wasn't shown");
+                    std::thread::sleep(Duration::from_secs(10 * 60));
+                    crate::sound::stop(key);
+                }
+                Ok(_) => crate::sound::stop(key),
+                Err(e) => {
+                    crate::diag::crumb(format!("desktop notification failed: {e}"));
+                    std::thread::sleep(Duration::from_secs(10 * 60));
+                    crate::sound::stop(key);
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn show_notification(d: &Delivery) -> Result<(), String> {
+    use tauri_winrt_notification::{Scenario, Toast, ToastDismissalReason};
+    let mut toast = Toast::new(Toast::POWERSHELL_APP_ID)
+        .title(&d.title)
+        .text1(&d.body)
+        // Opentern plays its own sound.
+        .sound(None);
+    if d.sound.is_some() {
+        let key = d.alert_id;
+        if d.away {
+            // Stays on screen until cleared (it needs a button for that).
+            toast = toast.scenario(Scenario::Reminder).add_button(tr("Stop"), "stop");
+        }
+        toast = toast
+            .on_dismissed(move |reason| {
+                if reason == Some(ToastDismissalReason::UserCanceled) {
+                    crate::sound::stop(key);
+                }
+                Ok(())
+            })
+            .on_activated(move |_| {
+                crate::sound::stop(key);
+                Ok(())
+            });
+    }
+    toast.show().map_err(|e| {
+        crate::diag::crumb(format!("desktop notification failed: {e:?}"));
+        clip(&format!("{e:?}"))
+    })
 }
 
 impl Alerts {
@@ -198,17 +454,31 @@ impl Alerts {
             .into_iter()
             .filter_map(|(_, _, json)| serde_json::from_str(&json).ok())
             .collect();
-        let (tx, delivery) = deliverer().unzip();
+        crate::sound::init(store.dir().join("cache"));
+        let (tx, reports, delivery) = match deliverer() {
+            Some((tx, rx, h)) => (Some(tx), Some(rx), Some(h)),
+            None => (None, None, None),
+        };
         Alerts {
             list,
             log,
             fed: HashMap::new(),
+            subs: HashMap::new(),
             seen: HashMap::new(),
             tx,
             delivery,
+            reports,
+            away: false,
             watcher: crate::watcher::Watcher::new(scripts),
             history: false,
         }
+    }
+
+    /// The window is closing: nothing more to send, and what's still being
+    /// sent is left for `finish_sending`, once the window is gone.
+    pub fn hand_off(&mut self) {
+        self.tx = None;
+        *SENDING.lock().unwrap_or_else(|e| e.into_inner()) = self.delivery.take();
     }
 
     /// Waits for messages still being sent (the background process,
@@ -217,6 +487,39 @@ impl Alerts {
         self.tx = None;
         if let Some(h) = self.delivery.take() {
             let _ = h.join();
+        }
+    }
+
+    /// What the delivery thread said back: a failure is kept on its alert
+    /// (and shown on its row) until that way works again.
+    pub fn take_reports(&mut self, store: &mut opentern_core::Store) {
+        let got: Vec<Report> = self
+            .reports
+            .as_ref()
+            .map(|r| r.try_iter().collect())
+            .unwrap_or_default();
+        for r in got {
+            self.record(store, r);
+        }
+    }
+
+    pub(crate) fn record(&mut self, store: &mut opentern_core::Store, r: Report) {
+        let Some((a, _)) = self.list.iter().find(|(a, _)| a.id == r.alert_id) else {
+            return;
+        };
+        let mut a = a.clone();
+        a.failures.retain(|f| f.channel != r.channel);
+        if let Some(reason) = r.error {
+            a.failures.push(Failure {
+                channel: r.channel.into(),
+                reason,
+                time: now_ms(),
+            });
+        }
+        if let Some((old, _)) = self.list.iter().find(|(x, _)| x.id == a.id)
+            && old.failures != a.failures
+        {
+            self.save(store, a);
         }
     }
 
@@ -235,28 +538,45 @@ impl Alerts {
         match store.save_alert(a.id, &json) {
             Ok(id) => {
                 a.id = id;
+                // Firing saves it too (its count): what it watches is the
+                // same then, and it keeps its memory, or "once per bar"
+                // fired again on the next price. An edit, or a resume,
+                // starts it afresh.
+                let same = |x: &Alert| {
+                    x.condition == a.condition
+                        && x.freq == a.freq
+                        && x.tf == a.tf
+                        && x.symbol == a.symbol
+                        && x.list == a.list
+                        && x.active == a.active
+                };
                 match self.list.iter_mut().find(|(x, _)| x.id == id) {
-                    Some(slot) => *slot = (a, Watch::default()),
+                    Some((x, _)) if same(x) => *x = a,
+                    Some(slot) => {
+                        *slot = (a, Watch::default());
+                        self.fed.retain(|k, _| k.0 != id);
+                        self.seen.retain(|k, _| k.0 != id);
+                        self.subs.retain(|k, _| k.0 != id);
+                    }
                     None => self.list.push((a, Watch::default())),
                 }
-                self.fed.remove(&id);
-                self.seen.remove(&id);
             }
             Err(e) => crate::diag::crumb(format!("couldn't save an alert: {e}")),
         }
     }
 
-    /// Feeds every active alert what it sees now (`probe`) and returns the
-    /// ones that fire, with a script's message if it has one. Expired
-    /// alerts are switched off and saved.
+    /// Feeds every active alert what it sees now (`probe`; a watchlist
+    /// alert asks the watcher for each of its symbols) and returns the ones
+    /// that fire, with a script's message if it has one. Expired alerts are
+    /// switched off and saved.
     pub fn evaluate(
         &mut self,
         store: &mut opentern_core::Store,
         mut probe: impl FnMut(&Alert, &mut crate::watcher::Watcher, i64) -> crate::watcher::Probe,
-    ) -> Vec<(usize, String)> {
+    ) -> Vec<Hit> {
         use crate::watcher::Probe;
         let now = now_ms();
-        let mut fire: Vec<(usize, String)> = Vec::new();
+        let mut fire: Vec<Hit> = Vec::new();
         let mut expired = Vec::new();
         for i in 0..self.list.len() {
             let a = &self.list[i].0;
@@ -267,40 +587,67 @@ impl Alerts {
                 expired.push(i);
                 continue;
             }
-            match probe(a, &mut self.watcher, now) {
-                Probe::Nothing => {}
-                Probe::Script(raised, forming) => {
-                    let Condition::Script { title, .. } = &a.condition else {
-                        continue;
-                    };
-                    let id = a.id;
-                    let close_only = a.freq == Freq::OncePerBarClose;
-                    let first = !self.seen.contains_key(&id);
-                    let seen = self.seen.entry(id).or_default();
-                    for (time, message, al_title) in raised {
-                        let wanted = match title {
-                            Some(t) => &al_title == t,
-                            None => al_title.is_empty(),
+            let id = a.id;
+            // (symbol, what it sees): one for a plain alert, one per symbol
+            // for a watchlist alert.
+            let seen_now: Vec<(Option<String>, Probe)> = match &a.list {
+                None => vec![(None, probe(a, &mut self.watcher, now))],
+                Some(l) => {
+                    let a = a.clone();
+                    l.symbols
+                        .iter()
+                        .map(|s| (Some(s.id.clone()), self.watcher.probe_on(&a, &s.id, now)))
+                        .collect()
+                }
+            };
+            for (symbol, p) in seen_now {
+                let key = (id, symbol.clone().unwrap_or_default());
+                match p {
+                    Probe::Nothing => {}
+                    Probe::Script(raised, forming) => {
+                        let a = &self.list[i].0;
+                        let Condition::Script { title, .. } = &a.condition else {
+                            continue;
                         };
-                        if !wanted || (close_only && time >= forming) {
+                        let close_only = a.freq == Freq::OncePerBarClose;
+                        let first = !self.seen.contains_key(&key);
+                        let seen = self.seen.entry(key).or_default();
+                        for (time, message, al_title) in raised {
+                            let wanted = match title {
+                                Some(t) => &al_title == t,
+                                None => al_title.is_empty(),
+                            };
+                            if !wanted || (close_only && time >= forming) {
+                                continue;
+                            }
+                            // Alerts from history don't fire when the alert is
+                            // made or the app starts; only new ones do.
+                            if seen.insert((time, message.clone())) && !first {
+                                fire.push(Hit {
+                                    i,
+                                    message,
+                                    symbol: symbol.clone(),
+                                });
+                            }
+                        }
+                    }
+                    Probe::Values(v, l, b) => {
+                        if self.fed.get(&key) == Some(&(v, l, b)) {
                             continue;
                         }
-                        // Alerts from history don't fire when the alert is
-                        // made or the app starts; only new ones do.
-                        if seen.insert((time, message.clone())) && !first {
-                            fire.push((i, message));
+                        self.fed.insert(key.clone(), (v, l, b));
+                        let (a, w) = &mut self.list[i];
+                        let w = match symbol {
+                            None => w,
+                            Some(_) => self.subs.entry(key).or_default(),
+                        };
+                        if w.feed(a, v, l, now, b) {
+                            fire.push(Hit {
+                                i,
+                                message: String::new(),
+                                symbol,
+                            });
                         }
-                    }
-                }
-                Probe::Values(v, l, b) => {
-                    let id = a.id;
-                    if self.fed.get(&id) == Some(&(v, l, b)) {
-                        continue;
-                    }
-                    self.fed.insert(id, (v, l, b));
-                    let (a, w) = &mut self.list[i];
-                    if w.feed(a, v, l, now, b) {
-                        fire.push((i, String::new()));
                     }
                 }
             }
@@ -310,12 +657,23 @@ impl Alerts {
             a.active = false;
             self.save(store, a);
         }
+        // An "only once" watchlist alert stops at its first symbol.
+        let mut once = HashSet::new();
+        fire.retain(|h| self.list[h.i].0.freq != Freq::Once || once.insert(h.i));
         fire
     }
 
-    /// Fires alert `i`: counts it, logs it, and sends it where it asks.
-    /// `price` fills `{{close}}`; a script's own message wins.
-    pub fn fire(&mut self, store: &mut opentern_core::Store, i: usize, price: f64, script_message: String) -> Fired {
+    /// Fires alert `i` (on `symbol`, for a watchlist alert): counts it,
+    /// logs it, and sends it where it asks. `price` fills `{{close}}`; a
+    /// script's own message wins.
+    pub fn fire(
+        &mut self,
+        store: &mut opentern_core::Store,
+        i: usize,
+        price: f64,
+        script_message: String,
+        symbol: Option<&str>,
+    ) -> Fired {
         let now = now_ms();
         let a = &mut self.list[i].0;
         a.fired += 1;
@@ -323,7 +681,12 @@ impl Alerts {
         if a.freq == Freq::Once {
             a.active = false;
         }
-        let a = a.clone();
+        let saved = a.clone();
+        let mut a = a.clone();
+        let list = a.list.as_ref().map(|l| l.name.clone());
+        if let Some(s) = symbol {
+            a.symbol = s.to_string();
+        }
         let ticker = a.symbol.rsplit(':').next().unwrap_or(&a.symbol).to_string();
         let exchange = a.symbol.split_once(':').map(|x| x.0).unwrap_or("").to_string();
         let time = jiff::Timestamp::from_millisecond(now)
@@ -342,10 +705,10 @@ impl Alerts {
         } else {
             message.clone()
         };
-        let name = if a.name.is_empty() {
-            ticker.clone()
-        } else {
-            a.name.clone()
+        let name = match (&list, a.name.is_empty()) {
+            (_, false) => a.name.clone(),
+            (Some(l), true) => format!("{ticker} · {l}"),
+            (None, true) => ticker.clone(),
         };
         let f = Fired {
             alert_id: a.id,
@@ -370,16 +733,20 @@ impl Alerts {
                 .filter(|c| !c.trim().is_empty());
             let email = a.email.then(|| email_to(store)).flatten();
             let _ = tx.send(Delivery {
+                alert_id: a.id,
                 title: format!("Opentern: {name}"),
                 body,
                 notify: a.notify,
-                sound: a.sound,
+                sound: a.sound.then(|| crate::sound::for_alert(store, &a)),
+                away: self.away,
                 webhook: a.webhook.clone(),
+                telegram: a.telegram,
                 telegram_chat: chat,
+                email_on: a.email,
                 email,
             });
         }
-        self.save(store, a);
+        self.save(store, saved);
         f
     }
 }
@@ -399,6 +766,21 @@ pub(crate) fn condition(c: &Condition) -> String {
         Condition::Plot { title, op: o, .. } => trf!("{title} {} the price", op(o)),
         Condition::Script { study, title: None, .. } => trf!("{study}: any alert() call"),
         Condition::Script { .. } => c.summary(),
+        Condition::Move { dir, pct, bars } => moved(*dir, *pct, *bars),
+    }
+}
+
+/// A move as people read it: "Moving up 5% in 3 bars".
+fn moved(dir: opentern_engine::alerts::Dir, pct: f64, bars: u32) -> String {
+    use opentern_engine::alerts::Dir;
+    let p = num(pct);
+    match (dir, bars) {
+        (Dir::Up, 1) => trf!("Moving up {}% in 1 bar", p),
+        (Dir::Up, bars) => trf!("Moving up {}% in {bars} bars", p),
+        (Dir::Down, 1) => trf!("Moving down {}% in 1 bar", p),
+        (Dir::Down, bars) => trf!("Moving down {}% in {bars} bars", p),
+        (Dir::Either, 1) => trf!("Moving up or down {}% in 1 bar", p),
+        (Dir::Either, bars) => trf!("Moving up or down {}% in {bars} bars", p),
     }
 }
 
@@ -425,6 +807,7 @@ fn condition_on(ticker: &str, c: &Condition) -> String {
         Condition::Plot { title, op: o, .. } => trf!("{ticker} {title} {} the price", op(o)),
         Condition::Script { study, title: None, .. } => trf!("{ticker} {study}: any alert() call"),
         Condition::Script { .. } => format!("{ticker} {}", c.summary()),
+        Condition::Move { dir, pct, bars } => format!("{ticker} {}", moved(*dir, *pct, *bars).to_lowercase()),
     }
 }
 
@@ -644,27 +1027,66 @@ impl App {
             crate::diag::crumb(format!("couldn't delete an alert: {e}"));
         }
         self.alerts.list.retain(|(a, _)| a.id != id);
+        crate::sound::stop(id);
     }
 
     /// Whether the active chart can answer for this alert itself: its
-    /// symbol, and (plot and script alerts) its study.
+    /// symbol, live (not its cached bars before the data comes, not a
+    /// replay of the past: both fired alerts), and (plot and script
+    /// alerts) its study on the alert's interval. Otherwise the watcher
+    /// answers, on the alert's own bars.
     fn on_chart(&self, a: &Alert) -> bool {
-        if a.symbol != self.chart.symbol.id {
+        if a.list.is_some()
+            || a.symbol != self.chart.symbol.id
+            || self.chart.status != opentern_data::hub::Status::Live
+            || self.chart.replaying()
+        {
             return false;
         }
         match &a.condition {
+            // A study's values depend on the interval (RSI on 5 minutes
+            // isn't RSI on 1 hour): the chart's, when it shows the alert's.
             Condition::Plot { uid, .. } | Condition::Script { uid, .. } => {
-                self.chart.studies.iter().any(|s| s.uid == *uid)
+                a.tf == self.chart.tf.label() && self.chart.studies.iter().any(|s| s.uid == *uid)
             }
+            // Counted in the alert's own bars: the chart's, when it shows
+            // that interval.
+            Condition::Move { .. } => a.tf == self.chart.tf.label(),
             _ => true,
         }
+    }
+
+    /// A Python study's alert while the chart shows its symbol on another
+    /// interval: only the chart can run Python, so the alert waits for its
+    /// interval to come back (said on its row).
+    fn waits_for_interval(&self, a: &Alert) -> bool {
+        let (Condition::Plot { uid, .. } | Condition::Script { uid, .. }) = &a.condition else {
+            return false;
+        };
+        a.list.is_none()
+            && a.symbol == self.chart.symbol.id
+            && a.tf != self.chart.tf.label()
+            && self.chart.studies.iter().any(|s| {
+                s.uid == *uid
+                    && s.meta()
+                        .id
+                        .split_once(':')
+                        .and_then(|(_, f)| crate::scripting::Lang::of(f))
+                        .is_some_and(|l| !l.in_process())
+            })
     }
 
     /// The chart's view of an alert: the value it watches, the level, and
     /// the bar.
     fn chart_probe(&self, a: &Alert, now: i64) -> crate::watcher::Probe {
         use crate::watcher::Probe;
-        let Some(price) = self.chart.bars.last().map(|b| b.close) else {
+        let Some(close) = self.chart.bars.last().map(|b| b.close) else {
+            return Probe::Nothing;
+        };
+        // Price and line alerts watch the traded price, as the watcher
+        // does: a Heikin Ashi or Renko close differs, and the alert
+        // switches between the two as the chart changes symbol.
+        let Some(price) = self.chart.last_price() else {
             return Probe::Nothing;
         };
         let b = if a.tf == self.chart.tf.label() {
@@ -696,8 +1118,16 @@ impl App {
                     .iter()
                     .find(|s| s.uid == *uid)
                     .and_then(|s| s.inst.out.plots.get(*plot)?.last().copied());
+                // Against the close the study saw.
                 match v {
-                    Some(v) => Probe::Values(v, value.unwrap_or(price), b),
+                    Some(v) => Probe::Values(v, value.unwrap_or(close), b),
+                    None => Probe::Nothing,
+                }
+            }
+            Condition::Move { .. } => {
+                let closes = self.chart.raw_closes(a.condition.move_bars() + 1);
+                match a.condition.move_from(&closes) {
+                    Some((v, l)) => Probe::Values(v, l, b),
                     None => Probe::Nothing,
                 }
             }
@@ -713,10 +1143,41 @@ impl App {
         }
     }
 
+    /// Watchlist alerts follow their list: a symbol added or removed there
+    /// is watched or dropped (saved, for the background process). A list
+    /// that's gone or renamed leaves its alert's symbols as they were.
+    fn follow_lists(&mut self) {
+        let mut changed = Vec::new();
+        for (a, _) in &self.alerts.list {
+            let Some(l) = &a.list else { continue };
+            let Some(w) = self.watchlists.iter().find(|w| w.name == l.name) else {
+                continue;
+            };
+            // Compared by id first: this runs every logic pass.
+            let ids = w.items.iter().filter_map(|i| match i {
+                crate::watchlists::Item::Symbol(s) => Some(s.id.as_str()),
+                _ => None,
+            });
+            let max = crate::dialogs::alert::MAX_LIST;
+            if !ids.take(max).eq(l.symbols.iter().map(|s| s.id.as_str())) {
+                let mut a = a.clone();
+                if let Some(l) = &mut a.list {
+                    l.symbols = w.symbols().into_iter().take(max).collect();
+                }
+                changed.push(a);
+            }
+        }
+        for a in changed {
+            self.alerts.save(&mut self.store, a);
+        }
+    }
+
     /// Every frame: checks alerts against new values and fires them. The
     /// chart answers for alerts on its symbol and studies; the watcher
     /// follows the rest (other symbols, studies no longer on the chart).
     pub(crate) fn poll_alerts(&mut self) {
+        self.alerts.take_reports(&mut self.store);
+        self.follow_lists();
         let off: Vec<Alert> = self
             .alerts
             .list
@@ -744,20 +1205,25 @@ impl App {
                 Some(p) => p,
                 None => w.probe(a, now),
             });
-        for (i, msg) in fire {
-            self.fire_alert(i, msg);
+        for h in fire {
+            self.fire_alert(h.i, h.message, h.symbol);
         }
     }
 
-    fn fire_alert(&mut self, i: usize, script_message: String) {
-        let symbol = self.alerts.list[i].0.symbol.clone();
+    fn fire_alert(&mut self, i: usize, script_message: String, on: Option<String>) {
+        let symbol = on.clone().unwrap_or_else(|| self.alerts.list[i].0.symbol.clone());
         let price = self
-            .last_price(&symbol)
+            .chart_price(&symbol)
             .or_else(|| self.alerts.watcher.price(&symbol))
+            .or_else(|| self.quotes.get(&symbol).map(|q| q.0))
             .unwrap_or(f64::NAN);
-        let f = self.alerts.fire(&mut self.store, i, price, script_message);
+        let f = self
+            .alerts
+            .fire(&mut self.store, i, price, script_message, on.as_deref());
         let body = shown(&f.symbol, &f.message);
-        self.notify(crate::icons::ph::ALARM, &f.name, &body, None);
+        let id = self.alerts.list[i].0.id;
+        let rings = self.alerts.list[i].0.sound;
+        self.notify_alert_fired(&f.name, &body, rings.then_some(id));
         self.egui_ctx.request_repaint();
     }
 
@@ -780,6 +1246,7 @@ impl App {
     /// The window is closing: alerts carry on in the background process
     /// if that's on and any is active.
     pub(crate) fn alerts_on_exit(&mut self) {
+        self.alerts.hand_off();
         self.refresh_alert_context();
         let Some(lock) = self.app_lock.take() else { return };
         drop(lock);
@@ -891,10 +1358,33 @@ impl App {
                 let font = theme::regular(12.5);
                 let what = crate::format::elide_to(p, &what, &font, r.width() - 34.0);
                 p.text(pos2(r.left() + 26.0, y2), Align2::LEFT_CENTER, what, font, t.text2);
-                let (line, c) = match self.alerts.watcher.error(a.id) {
-                    Some(e) if a.active => (trm(e).into_owned(), t.warn),
+                let failed = a.failures.first().map(|f| {
+                    let more = a.failures.len() - 1;
+                    let one = format!("{} {}: {}", crate::icons::ph::WARNING, tr(&f.channel), trm(&f.reason));
+                    if more > 0 { format!("{one} +{more}") } else { one }
+                });
+                let (line, c) = match (self.alerts.watcher.error(a.id), failed) {
+                    _ if a.active && self.waits_for_interval(a) => {
+                        (trf!("Paused until the chart is back on {}", a.tf), t.warn)
+                    }
+                    (Some(e), _) if a.active => (trm(e).into_owned(), t.warn),
+                    // A way of telling you that didn't work last time (issue #44).
+                    (_, Some(f)) => (f, t.warn),
                     _ => (trf!("{state} · {} · fired {}×", tr(a.freq.name()), a.fired), t.text3),
                 };
+                if !a.failures.is_empty() {
+                    let tip: Vec<String> = a
+                        .failures
+                        .iter()
+                        .map(|f| {
+                            let when = jiff::Timestamp::from_millisecond(f.time)
+                                .map(|ts| crate::i18n::date(&ts.to_zoned(jiff::tz::TimeZone::system()), "%-d %b %H:%M"))
+                                .unwrap_or_default();
+                            format!("{}: {} · {when}", tr(&f.channel), trm(&f.reason))
+                        })
+                        .collect();
+                    resp.clone().on_hover_text(tip.join("\n"));
+                }
                 p.text(
                     pos2(r.left() + 26.0, y3),
                     Align2::LEFT_CENTER,
@@ -1049,8 +1539,297 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failure_reasons_are_short_and_keep_no_secret() {
+        assert_eq!(http_reason(&ureq::Error::StatusCode(502)), "HTTP 502");
+        assert_eq!(http_reason(&ureq::Error::HostNotFound), "Host not found");
+        let refused = ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(http_reason(&refused), "Connection refused");
+        assert_eq!(clip("\n  first line\nsecond"), "first line");
+        let long = "x".repeat(200);
+        assert_eq!(clip(&long).chars().count(), 80);
+        // Telegram's own words, with the token taken out.
+        let token = "123:SECRET";
+        assert!(!clip(&format!("Unauthorized for bot{token}").replace(token, "…")).contains("SECRET"));
+    }
+
+    /// A way of telling the person that failed shows on the alert's row,
+    /// and goes once it works again.
+    #[test]
+    fn a_failed_delivery_shows_on_the_row_until_it_works() {
+        let mut d = crate::drive::Driver::new("alert-failure-row");
+        d.app.save_alert(Alert {
+            symbol: "BINANCE:BTCUSDT".into(),
+            message: "Breakout".into(),
+            webhook: "https://example.invalid/hook".into(),
+            ..Alert::default()
+        });
+        let id = d.app.alerts.list[0].0.id;
+        d.app.layout.widget = Some(crate::shell::Widget::Alerts);
+        let fail = |error: Option<&str>| Report {
+            alert_id: id,
+            channel: "Webhook",
+            error: error.map(str::to_string),
+        };
+        d.app.alerts.record(&mut d.app.store, fail(Some("HTTP 502")));
+        d.frame(vec![]);
+        let texts = d.texts().join("\n");
+        assert!(texts.contains("Webhook: HTTP 502"), "{texts}");
+        // Kept with the alert (the background helper's show on opening).
+        let saved = d.app.store.alerts();
+        assert!(saved.iter().any(|(_, j)| j.contains("HTTP 502")));
+        d.app.alerts.record(&mut d.app.store, fail(None));
+        d.frame(vec![]);
+        let texts = d.texts().join("\n");
+        assert!(!texts.contains("HTTP 502"), "{texts}");
+        assert!(texts.contains("fired"), "{texts}");
+    }
+
+    /// An alert that fired keeps its memory: "once per bar" means once,
+    /// though firing saves it (its count).
+    #[test]
+    fn once_per_bar_fires_once_even_after_saving() {
+        let dir = std::env::temp_dir().join(format!("opentern-alerts-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = opentern_core::Store::open(&dir).unwrap();
+        let mut alerts = Alerts::load(&store, dir.join("scripts"));
+        alerts.save(
+            &mut store,
+            Alert {
+                symbol: "TEST:X".into(),
+                tf: "1h".into(),
+                condition: Condition::Price {
+                    op: opentern_engine::alerts::Op::GreaterThan,
+                    value: 10.0,
+                },
+                freq: Freq::OncePerBar,
+                ..Alert::default()
+            },
+        );
+        let bar = bucket("1h", now_ms());
+        let mut fired = 0;
+        for price in [11.0, 11.5, 12.0, 12.5] {
+            for h in alerts.evaluate(&mut store, |_, _, _| crate::watcher::Probe::Values(price, 10.0, bar)) {
+                alerts.fire(&mut store, h.i, price, h.message, None);
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, 1, "fired again in the same bar");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A watchlist alert on a change in %: each symbol is watched on its
+    /// own, and only the one that moved fires, named in the log.
+    #[test]
+    fn a_watchlist_alert_fires_per_symbol() {
+        use opentern_core::{Bar, Symbol};
+        use opentern_engine::alerts::{Dir, ListTarget};
+        let dir = std::env::temp_dir().join(format!("opentern-alerts-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = opentern_core::Store::open(&dir).unwrap();
+        let mut alerts = Alerts::load(&store, dir.join("scripts"));
+        let syms = vec![Symbol::bare("TEST:AAA"), Symbol::bare("TEST:BBB")];
+        alerts.save(
+            &mut store,
+            Alert {
+                tf: "1D".into(),
+                condition: Condition::Move {
+                    dir: Dir::Up,
+                    pct: 5.0,
+                    bars: 1,
+                },
+                freq: Freq::OncePerBar,
+                list: Some(ListTarget {
+                    name: "Mine".into(),
+                    symbols: syms.clone(),
+                }),
+                ..Alert::default()
+            },
+        );
+        let sent = std::cell::RefCell::new(Vec::new());
+        let list: Vec<Alert> = alerts.list.iter().map(|(a, _)| a.clone()).collect();
+        alerts.watcher.sync(list.iter(), &|r| sent.borrow_mut().push(r));
+        let sessions: Vec<(u64, String)> = sent
+            .borrow()
+            .iter()
+            .filter_map(|r| match r {
+                opentern_data::Request::Open { chart, symbol, .. } => Some((*chart, symbol.id.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sessions.len(), 2, "a session per symbol");
+        let day = 86_400_000;
+        let now = now_ms() / day * day;
+        let bar = |t: i64, c: f64| Bar {
+            time: t,
+            open: c,
+            high: c,
+            low: c,
+            close: c,
+            quote_volume: None,
+            volume: 1.0,
+        };
+        for (session, id) in &sessions {
+            // AAA up 8% today, BBB up 1%.
+            let today = if id == "TEST:AAA" { 108.0 } else { 101.0 };
+            alerts.watcher.apply(opentern_data::Event::Bars {
+                chart: *session,
+                bars: vec![bar(now - day, 100.0), bar(now, today)],
+                complete: true,
+            });
+            alerts.watcher.apply(opentern_data::Event::Status {
+                chart: *session,
+                status: opentern_data::hub::Status::Live,
+            });
+        }
+        let hits = alerts.evaluate(&mut store, |a, w, now| w.probe(a, now));
+        let on: Vec<_> = hits.iter().map(|h| h.symbol.clone()).collect();
+        assert_eq!(on, [Some("TEST:AAA".to_string())]);
+        let f = alerts.fire(&mut store, hits[0].i, 108.0, String::new(), hits[0].symbol.as_deref());
+        assert_eq!(f.symbol, "TEST:AAA");
+        assert!(f.message.starts_with("AAA — Moving up 5%"), "{}", f.message);
+        // The alert itself still covers the whole list.
+        assert!(alerts.list[0].0.symbol.is_empty());
+        assert_eq!(alerts.list[0].0.list.as_ref().unwrap().symbols.len(), 2);
+        // Once per bar: not again today.
+        assert!(alerts.evaluate(&mut store, |a, w, now| w.probe(a, now)).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A study alert is answered by the chart only while the chart shows
+    /// the alert's interval; on another one the watcher answers on the
+    /// alert's own bars (issue #52: switching the chart to 5 minutes used
+    /// to judge a 1-hour RSI alert on 5-minute RSI).
+    #[test]
+    fn a_study_alert_keeps_its_interval_when_the_chart_changes() {
+        use opentern_core::Timeframe;
+        let mut d = crate::drive::Driver::new("alerts-study-interval");
+        d.app.add_study(opentern_series::builtins::by_id("rsi").unwrap());
+        d.wait(|a| a.chart.status == opentern_data::hub::Status::Live);
+        let uid = d.app.chart.studies.last().unwrap().uid;
+        let tf = d.app.chart.tf;
+        let plot = Alert {
+            symbol: d.app.chart.symbol.id.clone(),
+            tf: tf.label(),
+            condition: Condition::Plot {
+                uid,
+                study: "RSI".into(),
+                plot: 0,
+                title: "RSI".into(),
+                op: opentern_engine::alerts::Op::GreaterThan,
+                value: Some(70.0),
+            },
+            ..Alert::default()
+        };
+        let script = Alert {
+            condition: Condition::Script {
+                uid,
+                study: "RSI".into(),
+                title: None,
+            },
+            ..plot.clone()
+        };
+        assert!(d.app.on_chart(&plot) && d.app.on_chart(&script));
+        let other = ["5m", "1h", "1D"]
+            .into_iter()
+            .filter_map(Timeframe::parse)
+            .find(|t| *t != tf)
+            .unwrap();
+        d.app.set_interval(other);
+        d.wait(|a| a.chart.tf == other && a.chart.status == opentern_data::hub::Status::Live);
+        assert!(
+            d.app.chart.studies.iter().any(|s| s.uid == uid),
+            "the study stays on the chart"
+        );
+        assert!(!d.app.on_chart(&plot) && !d.app.on_chart(&script));
+        // A built-in runs in the watcher: nothing waits for the chart.
+        assert!(!d.app.waits_for_interval(&plot));
+        d.app.set_interval(tf);
+        d.wait(|a| a.chart.tf == tf && a.chart.status == opentern_data::hub::Status::Live);
+        assert!(d.app.on_chart(&plot) && d.app.on_chart(&script));
+    }
+
+    /// A Python study's alert can't move to the watcher: while the chart
+    /// shows another interval it waits, and its row says until when.
+    #[test]
+    fn a_python_alert_waits_for_its_interval() {
+        use opentern_core::Timeframe;
+        if opentern_script::python::interpreter().is_none() {
+            eprintln!("no Python; skipping");
+            return;
+        }
+        let mut d = crate::drive::Driver::new("alerts-python-interval");
+        let dir = d.app.scripts_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("up.py"),
+            "from opentern import *\nindicator('Up')\ndef compute(bars):\n    plot(bars.close, 'Close')\n",
+        )
+        .unwrap();
+        d.app.add_script("up.py");
+        d.wait(|a| a.chart.studies.iter().any(|s| s.meta().id == "py:up.py"));
+        d.wait(|a| a.chart.status == opentern_data::hub::Status::Live);
+        let uid = d
+            .app
+            .chart
+            .studies
+            .iter()
+            .find(|s| s.meta().id == "py:up.py")
+            .unwrap()
+            .uid;
+        let tf = d.app.chart.tf;
+        let a = Alert {
+            symbol: d.app.chart.symbol.id.clone(),
+            tf: tf.label(),
+            condition: Condition::Plot {
+                uid,
+                study: "Up".into(),
+                plot: 0,
+                title: "Close".into(),
+                op: opentern_engine::alerts::Op::GreaterThan,
+                value: Some(1e12),
+            },
+            active: true,
+            ..Alert::default()
+        };
+        assert!(d.app.on_chart(&a) && !d.app.waits_for_interval(&a));
+        let other = ["5m", "1h", "1D"]
+            .into_iter()
+            .filter_map(Timeframe::parse)
+            .find(|t| *t != tf)
+            .unwrap();
+        d.app.set_interval(other);
+        d.wait(|a| a.chart.tf == other);
+        assert!(!d.app.on_chart(&a) && d.app.waits_for_interval(&a));
+        d.app.set_interval(tf);
+        d.wait(|a| a.chart.tf == tf && a.chart.status == opentern_data::hub::Status::Live);
+        assert!(d.app.on_chart(&a) && !d.app.waits_for_interval(&a));
+        assert_eq!(d.app.panics, 0);
+    }
+
+    #[test]
     fn buckets() {
         assert_eq!(bucket("1h", 3_600_000 * 5 + 10), 3_600_000 * 5);
         assert_eq!(bucket("nonsense", 86_400_000 + 1), 86_400_000);
+    }
+
+    /// Closing the window waits for alerts still being sent, but not for
+    /// ever (issue #70).
+    #[test]
+    fn closing_waits_for_sends_under_way() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let sent = std::sync::Arc::new(AtomicBool::new(false));
+        let s = sent.clone();
+        *super::SENDING.lock().unwrap() = Some(std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            s.store(true, Ordering::SeqCst);
+        }));
+        super::finish_sending(Duration::from_secs(10));
+        assert!(sent.load(Ordering::SeqCst), "waited for it");
+        // One that hangs is given up on.
+        *super::SENDING.lock().unwrap() = Some(std::thread::spawn(|| std::thread::sleep(Duration::from_secs(30))));
+        let t = Instant::now();
+        super::finish_sending(Duration::from_millis(200));
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 }

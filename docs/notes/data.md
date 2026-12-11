@@ -6,7 +6,10 @@ Moved out of `AGENTS.md` (Nov 2026) to keep the briefing short. Keep it current:
 `App` sends `Request::Open { chart, symbol, tf }` → the hub starts a session thread: cache →
 publish → network tail → publish → stream (Binance WS / Yahoo poll / demo / formula legs),
 reconnecting with backoff; `More` loads older history (cache first). Events come back over
-a channel and wake the UI. **Each (re)open gets a new chart id** (`App::open_chart`);
+a channel and wake the UI (at most ~30 times a second, `app::STREAM_FRAME`); they're
+drained in `App::run_logic`, eframe's `logic` hook, which runs while the window is hidden
+too, so no backlog builds up (PR #42 found the freeze; Renko and the other built-from-all-bars
+chart types now rebuild once per batch in `Chart::settle`, not per tick). **Each (re)open gets a new chart id** (`App::open_chart`);
 events for old ids are dropped. Studies update incrementally: `Instance::update` steps
 closed bars once and recomputes the forming bar on a clone. `Chart::data_version` bumps on
 every data change (scripts re-run on it). A chart's last close is copied into the
@@ -26,13 +29,30 @@ a pair with fewer.
   download for keys, quotes polled 1/s), `ibkr.rs` (Client Portal gateway, snapshots
   polled 1/s). **The four keyed ones are written from their documented APIs and tested
   on recorded replies only; nobody has run them against a real account yet.**
+  Alpaca without EXT drops pre- and after-hours bars from each page, so
+  `latest`/`before` page back (`Alpaca::newest`, `gather`, at most 20 pages)
+  until they hold the bars asked for (issue #52, Dec 2026).
 - **Resampling rules** (`resample.rs`, checked 30 Nov 2026): intervals a
   source lacks are built from the longest native one that divides them,
   a whole-hour base first for whole hours (Yahoo's 90m keeps 60 days, its
   1h 2 years: 12h from 90m stopped in September). Intraday days start at
-  their first bar (a stock's session open; 04:00 with EXT) or, for crypto,
-  at midnight (`resample_at`, `hub::round_the_clock`: a fetch from 12:01
-  put the first day's 3m bars off Binance's grid). Longer than a session
+  their first bar (a stock's session open; 04:00 with EXT), for crypto
+  at midnight (`resample_on`, `hub::day_starts`: a fetch from 12:01
+  put the first day's 3m bars off Binance's grid), and for `Market::Forex`
+  (pairs, OANDA, the futures) at the first bar from 17:00 New York
+  (`resample::Day::Forex`, Dec 2026): 4h at 17, 21, 01 ... like TradingView
+  and MetaTrader, a future's at its 18:00 reopen. Before, a pair's day was
+  its zone's (Yahoo: London; the starter list: UTC), so 4h opened at 00:00
+  London, out of step with every broker. **OANDA's days** run 17:00 to
+  17:00 New York too (`dailyAlignment=17`, its own default; were UTC, which
+  made a two-hour Sunday "day"), dated by their trading day
+  (`resample::forex_date`; `since` asks from 7 h earlier), hour bars on the
+  same grid, weeks and months built from the days (OANDA's own W/M are not
+  asked for: their alignment is unclear), live bars by
+  `BarBuilder::forex_days`; the cache drops its old 2h–1M bars once
+  (`oanda_forex_day`). Tested on made-up replies only. **Yahoo's days are
+  not changed:** they're London dates and its 1h keeps only 2 years, so
+  17:00 days would cost the history (the maintainer's call, Dec 2026). Longer than a session
   (7h, 9h, 12h on a US stock): one bar a session. Weeks start Monday,
   months on the 1st, 3M/6M/12M on quarters, halves, years.
   `odd_intervals_keep_every_bar_once_and_start_where_they_should` checks
@@ -59,14 +79,49 @@ a pair with fewer.
 - Shared: `builder.rs` (`BarBuilder`: trades/prices → bars on the resampler's grid),
   `provider::{page_back, page_forward, ws_candles, get_json_with, split_pair, …}`,
   `creds.rs` (`Credentials`, `Debug` redacts). Routing in `hub::provider_for` by
-  exchange prefix: `BYBIT:`, `OKX:`, `COINBASE:`, `KRAKEN:`, `OANDA:`, `IBKR:`; US
+  exchange prefix: `BYBIT:`, `OKX:`, `COINBASE:`, `KRAKEN:`, `BITFINEX:`, `GEMINI:`,
+  `OANDA:`, `IBKR:`; US
   stocks → Alpaca and NSE/BSE → Upstox when their keys are set, else Yahoo. Changing
   credentials restarts open chart sessions. Quotes for non-Yahoo, non-Binance symbols
-  come from two daily bars every 30 s. Search loads Bybit/OKX/Coinbase/Kraken lists
-  (daily since Nov 2026; a coin search with no match asks Binance's exchangeInfo
-  for that pair at once, alongside Yahoo's search), ties prefer Binance, Coinbase, Bybit, OKX, Kraken; `EXCHANGE:` narrows,
-  and `EXCHANGE:` alone lists that exchange (`hub::browse`: major coins first, up to 500);
-  `OANDA:X` / `IBKR:X` are offered as typed.
+  come from two daily bars every 30 s.
+- **Symbol lists (`lists.rs`, Dec 2026):** every source search keeps a list for is one
+  entry in `lists::SOURCES` (name, whether it's coins, its key, its fetch). Each list is
+  fetched on its own thread and stamped on its own (`symbol_list_at_v8:<name>`; bump
+  the version when a list's contents change): daily, the coin lists sooner when a search
+  found a new coin (a coin search with no match asks Binance's exchangeInfo for that pair
+  at once, alongside Yahoo's search), and a keyed list as soon as its key is set or
+  changed, and once per run. A failed list waits 30 min. The key is compared in memory
+  only, never stored, and a list fetched with a key changed meanwhile isn't saved. A
+  list that lands re-answers the last typed search only if it was under a minute ago.
+  Sources: Binance/Bybit/OKX/Coinbase/Kraken/Bitfinex/Gemini spot, the perps,
+  Hyperliquid, and OANDA. Ties prefer Binance, Coinbase, Bybit, OKX, Kraken,
+  Bitfinex, Gemini; `EXCHANGE:` narrows,
+  and `EXCHANGE:` alone lists that exchange (`hub::browse`: major coins first, up to 500).
+- **Key checks (`check.rs`, Dec 2026):** Settings → Data providers checks every keyed
+  provider that has a key when the page opens and after Save (one cheap request each, in
+  parallel, off the UI thread; not in demo or headless runs) and shows what's wrong under
+  its section: key refused, can't reach it (IBKR: the gateway isn't running), the IBKR
+  gateway not logged in, or the service's own message. Nothing shows when it's fine.
+  **A new keyed provider** gets a `check::Keyed` variant (the compiler then asks for its
+  name and check), its keys in `Credentials` and the providers form, and, with a symbol
+  list, a `lists::SOURCES` entry; the module comment has the steps. Saving keys also
+  fetches the keyed lists at once (`hub::KEYS_CHANGED`), not at the next search.
+- **OANDA in search** (PR #40): no public list, so the account's own instruments
+  (`/v3/accounts/{id}/instruments`, source `oanda`, shown only while a key is set),
+  classified by `type`: CURRENCY → forex, METAL → commodity, a CFD → crypto (`BTC_USD`),
+  commodity (`BCO_USD`) or index (`SPX500_USD`; bond and yield CFDs have no kind of their
+  own and sit here too). `oanda::instrument` cuts before the last three letters
+  (`HK33HKD` → `HK33_HKD`), letters and digits only. All OANDA symbols, coins too, keep
+  forex hours: OANDA's crypto CFDs trade Sunday to Friday like forex (its hours pages,
+  Dec 2026). Anything else is offered as typed.
+- **IBKR in search:** `IBKR:VOD` asks the gateway's `secdef/search` (only with a gateway
+  set) and lists each stock listing on an exchange we know the hours of:
+  `IBKR:VOD` (US: NASDAQ, NYSE, ARCA, AMEX, BATS) and `IBKR:VOD.LSE` elsewhere
+  (`calendar::ibkr_venue`: venue and currency; `Market::of` gives the hours). A space in
+  IBKR's ticker is a dot (`IBKR:BRK.B` is "BRK B"). Search keeps each listing's contract
+  id, so the chart opens the one picked; without it `Ibkr::conid` picks the listing on
+  the suffix's exchange, else the US one, else the first. Written from IBKR's docs,
+  **never run against a real gateway**; the "as typed" `IBKR:X` stays as a fallback.
 - **OKX gotcha:** `www.okx.com` is unreachable from some networks (it is from this
   machine); the adapter falls back to `app.okx.com` / `my.okx.com` and remembers.
 - **Yahoo hosts (Nov 2026):** `provider::get_json` sends every
@@ -77,7 +132,9 @@ a pair with fewer.
   index boards flag members whose cached bars still serve.
 - **Error wording:** `Error::Offline` says "check your internet" only when
   nothing answered in 2 min (`provider::net_ok`, set by every reply and
-  websocket message); else "Couldn't reach the data service". `Error::Down`
+  websocket message); else "Couldn't reach the data service"
+  (`provider::UNREACHABLE`). Both point to the proxy (Settings → General),
+  since a blocked network looks the same. `Error::Down`
   names a service that's failing. The chart shows the no-signal icon only
   for `provider::NO_INTERNET`. A session's status goes `Live` as soon as a
   load succeeds.
@@ -199,11 +256,22 @@ a pair with fewer.
   market streams are under `/market/ws/` since late 2026: the old `/ws/`
   path connects and sends nothing), `Bybit::perp()` (`category=linear`),
   OKX `BTC-USDT-SWAP` (volume from column 6: column 5 counts contracts;
-  its book counts contracts too, so the DOM says so). Lists saved as
+  its book counts contracts too, turned into coins with the instrument's
+  `ctVal`, `book::venues::Okx::swap`). Lists saved as
   sources `*_perp` (meta `symbol_lists_at_v2` forced a refetch). Quotes via
   per-pair streams. `Request::Funding` → legend "Funding +0.0034% 3h 11m"
   (`App::poll_funding`, once a minute). Perpetuals never get a spot
-  `successor`. Not yet: open interest.
+  `successor`. Open interest: see the section below.
+- **Perpetuals on shares, commodities and currencies** (issue #48, Dec 2026):
+  Binance lists them as `contractType: TRADIFI_PERPETUAL` (its `underlyingType`
+  EQUITY, COMMODITY, FX; HK/KR/TW/CN equities and pre-IPO ones too), Bybit as
+  `symbolType` stock/ETF/commodity/forex, OKX as `instCategory` 3/4/5. All stay
+  `AssetKind::Crypto` (TradingView: crypto swaps; 24/7). What they follow is kept
+  in the description, `opentern_core::perp_description` → "NVDA / USDT Stock
+  Perpetual", read back by `perp_follows`, so it travels into watchlists; the
+  logo is then the company's (`logos::us_share`), the commodity's drawing or the
+  currency flags. Only US equities are tagged on Binance (others have no logo to
+  find); OKX's category 3 has some non-US names that fall back to a letter.
 - **Hyperliquid perpetuals** (`hyperliquid.rs`, Nov 2026; verified live by
   `live::hyperliquid_perpetuals`): everything is a POST of JSON to
   `api.hyperliquid.xyz/info` (`provider::post_json`): `candleSnapshot`
@@ -349,7 +417,71 @@ a pair with fewer.
 - Live-tested 12 Nov 2026: US closes matched Nasdaq for 33 sessions on 4
   symbols; Binance vs Coinbase median gap 0.13%.
 
+## Request limits and one quote worker (issue #76, Dec 2026)
+A user switching coins a few times got blocked by Bybit: every
+`Request::Quotes` (sent on each chart switch, since charted symbols are
+quoted) restarted the quote worker, so every watched pair reconnected and
+asked REST for its daily bars again, and Yahoo and keyed symbols were all
+asked again at once.
+- **One quote worker for good** (`hub::quote_worker`, `QuoteCmd::Set`):
+  a new list changes what it follows. The same list does nothing. Yahoo's
+  and the keyed providers' threads read the current list each round
+  (`List`) and keep each symbol's last ask, so a symbol back on the list
+  is asked for when due, not at once. `Quoter::wanted` drops a late answer
+  for a symbol taken off; new formulas are worked out at once from legs
+  already quoted.
+- **One connection per exchange** (`pricefeed.rs`): Binance spot and
+  perps, Bybit spot and perps, OKX, Coinbase, Kraken, Bitfinex, Gemini and
+  Hyperliquid each get one websocket for every watched pair (`Feed`: the
+  exchange's subscribe/unsubscribe messages and parsing; another
+  connection only past `capacity`: Bitfinex 25, Binance futures 200).
+  A new pair costs one subscribe message and one REST request for its
+  previous close (`daily_snapshot`, on a thread of its own); the others
+  are untouched. Binance spot uses the day's open as its base (as before)
+  and asks REST only if the stream is silent for 5 s. A pair the stream
+  hasn't moved for 2 min (a quiet market, a dropped subscription) is asked
+  over REST, at most every 2 min; while the connection is down REST keeps
+  every pair going. Prices go out at most every 250 ms per pair. Trade
+  feeds (Coinbase, Bitfinex, Gemini) skip trades older than the newest
+  taken. Gemini's `l2` is the only way to its trades and is heavy (≈2,500
+  book messages in 30 s for BTCUSD), and BTCUSD there trades rarely (2
+  trades in 30 s), so its quotes move slowly; that's the market.
+  Live check 10 Dec 2026 (`exchange_quote_streams_follow_list_changes`):
+  all eleven feeds streamed, and the ETH pairs joined without a pause in
+  the BTC ones (Binance perps and Kraken reachable that day).
+- **Every request waits its turn per service** (`limits.rs`): `fetch_json`,
+  `post_json` and `get_json_with` go through `limits::wait` (spacing from
+  each service's published limit, per IP, shared by charts, quotes and
+  search) and `read_json` (429, 418, Bybit's 403, and bodies that mean
+  "too many": Bybit `retCode` 10006/10018, OKX 50011, Kraken
+  `EGeneral:Too many requests`, Bitfinex 11010). A limit pauses every
+  request to that service for `Retry-After`, else 2 min doubling to 15
+  (Bybit 10: its ban; it says more than 30 min may be permanent; a 403
+  whose page names a country or region is its country block, left an
+  ordinary error, unverified: no blocked network to try). During
+  a pause requests fail at once with "{name} is limiting requests. Trying
+  again in N min."; streams already open carry on and exchange feeds don't
+  reconnect. Unknown hosts get a service each (per host and port).
+  This replaced `provider::Cool` (Yahoo only) and `provider::Pace`.
+- **A closed chart stops downloading** (`SessionHandle::stop` sets its
+  flag; `limits::set_cancel` on the session's thread, passed to
+  `page_back_at_once`'s threads): its next request fails with
+  `limits::STOPPED`, and the session says nothing more.
+
 ## One Yahoo price feed (0.2.13, Nov 2026)
+- **The quote worker's threads** (`hub::quote_worker`, issue #52, Dec
+  2026): each source runs on a thread of its own, so a slow one never
+  holds up another's prices. The exchanges' streams (`pricefeed`) send
+  into one channel; the worker's own thread hands each price on as it
+  arrives (`hand_on`: quote, then the formulas using it). Yahoo
+  (`yahoo_quotes`) and the keyed providers (`keyed_quotes`) are asked on
+  two more threads; both get every polled symbol and pick theirs each
+  round (`yahoo_routed`: keys can change while running). The `Quoter` is
+  shared behind a mutex, never held across a request. Before this,
+  Binance and the other exchanges' prices waited for every Yahoo and keyed
+  request (up to 20 s each). Live check 8 Dec 2026
+  (`every_source_quotes_together`): Binance every ~2 s throughout, Bybit
+  and Kraken live, Yahoo every 30 s, the coin/stock formula on both legs.
 - **Quotes** (`hub::YahooQuotes` in the quote worker): every Yahoo-routed
   symbol (watchlist, paper, charted US stocks, custom indices and **all
   their members**) goes in one spark batch (20 a request), every 30 s
@@ -371,14 +503,13 @@ a pair with fewer.
   limits: 200/min, 250/min and 1,000 per 30 min, 50 history calls/min, and
   their charts poll too). Live check 1 Dec 2026: 30 US charts at once,
   every gap 9.6–10.7 s for 95 s, no errors.
-- **Yahoo's shared pause** (`provider::Cool`, `YAHOO_COOL`, Dec 2026): the
-  first 429 on any Yahoo request (`yahoo_get` or `fundamentals::text`, which
-  every Yahoo call goes through) pauses them all for 2 min (doubling on
-  each block in a row, up to 15; an answer resets it), without trying the
-  other host. Requests during the pause fail at once with "Yahoo is
-  limiting requests. Trying again in N min." (no network); afterwards they
-  go out 0.5 s apart for a minute. Yahoo publishes no limits; community
-  reports say blocks follow bursts and last minutes to an hour.
+- **Yahoo's shared pause** (`limits::YAHOO`, Dec 2026; every service has
+  one now, see "Request limits" above): the first 429 on any Yahoo
+  request (`yahoo_get` or `fundamentals::text`) pauses them all for 2 min
+  (doubling on each block in a row, up to 15; an answer resets it),
+  without trying the other host. Afterwards requests go out 0.5 s apart
+  for a minute. Yahoo publishes no limits; community reports say blocks
+  follow bursts and last minutes to an hour.
 - **Yahoo leaves the forming intraday bar empty** (1m: the whole minute)
   and sends the live price as one extra point stamped `regularMarketTime`.
   `fold_now_point` starts the forming bar from that point, on the session's
@@ -402,9 +533,8 @@ a pair with fewer.
   Crypto hotlists rank by Binance's rolling 24 h change (only the price is
   shared there).
   Every charted symbol is in the quote subscription (not only US stocks).
-  Bybit/OKX/Coinbase/Kraken pairs get one stream thread each in the quote
-  worker (`hub::stream_quote`, 1D bars, ≤ 1 update/s; `PairStreams` stops
-  them with the worker). Keyed providers still use `daily_quote` every 30 s:
+  The crypto exchanges' pairs share one connection per exchange
+  (`pricefeed`, above). Keyed providers still use `daily_quote` every 30 s:
   Alpaca's free plan allows one websocket (the chart's), and Upstox/IBKR
   would need batched quote calls nobody can test without an account. Charts still poll
   their own bars (spark has no volume or intraday bars).
@@ -540,7 +670,8 @@ a pair with fewer.
 
 ## Proxy (Dec 2026, issue #36)
 - `opentern_core::net`: `route()` picks Direct or a proxy: the one typed in
-  Settings → Data providers (settings key `proxy`, its password in the keychain
+  Settings → General → Proxy (`dialogs/proxy.rs`; moved from Data providers in
+  Dec 2026, as it covers every connection) (settings key `proxy`, its password in the keychain
   as `proxy-password`) always; else the computer's (`ALL_PROXY`/`HTTPS_PROXY`/
   `HTTP_PROXY`, then `scutil --proxy`, GNOME's `gsettings`, Windows' Internet
   settings via `reg query`; looked up every 5 min) while it answers a TCP probe
@@ -581,3 +712,96 @@ a pair with fewer.
   an env marker). UDP (QUIC, DNS) wasn't watched. Tests: `net::tests` (both handshakes against fakes) and
   `provider::proxy_live` (ignored: Yahoo and a Binance stream through an in-test
   forwarding proxy; a dead typed proxy fails; a dead computer proxy goes direct).
+
+## Turnover (PR #58, Dec 2026)
+
+- `Bar::quote_volume`: the traded value in the quote currency, `None`
+  when the source doesn't give it (cache column `qv`, nullable).
+- Exact from Binance (kline column 7, stream `q`), Bybit (`turnover`),
+  OKX (column 7, `volCcyQuote`, spot and swaps), Kraken (`vwap ×
+  volume`, REST and stream) and Alpaca (`vw × v`; live trades add
+  `price × size` through `BarBuilder::with_turnover`). Coinbase,
+  Hyperliquid, Yahoo, Upstox, OANDA and IBKR give none.
+- Resampling and the brick chart types (Renko, Kagi, Line Break, P&F)
+  sum it only while every part has it; otherwise `None`.
+- The Volume indicator's Show turnover falls back to hlc3 × volume
+  where a bar has none, and the legend says "Turnover (est.)" when
+  the newest bar has none.
+- The cache dropped BINANCE/BYBIT/OKX/KRAKEN bars once (meta
+  `turnover`) so their history comes back with it. US stocks weren't
+  dropped (Yahoo can't give old intraday bars again), so an Alpaca
+  chart's older cached bars stay estimated.
+
+## Bitfinex and Gemini (Dec 2026)
+Added as plain exchanges after reading their terms (9 Dec 2026): both allow
+personal use and analysis, and storing and copying the data for it; neither
+may go into an index or benchmark (so no aggregated prices; AGENTS.md).
+Bitstamp was left out: its site terms forbid collecting its prices by
+automated means.
+- **Bitfinex** (`bitfinex.rs`): candles `[time, open, CLOSE, HIGH, LOW,
+  volume]`, newest first, 10,000 a request back to the listing; 30 candle
+  requests a minute (`PACE`, 2 s). Bitfinex says "UST" for USDT and writes
+  `tAAVE:USD` when a side isn't 3 letters: tickers say USDT, no colon
+  (`symbol`, `ticker_of`). Prices have 5 significant digits, so a pair's
+  tick comes from its last price (`tick_at`; the list uses `tickers`).
+  Live bars are built from the `trades` channel's `te` messages on the
+  forming bar from REST: its `candles` channel updated a daily bar none in
+  75 s.
+- **Gemini** (`gemini.rs`): candles are finished bars only (a minute shows
+  10–45 s after it ends, an hour or day once over), no paging (a day of 1m,
+  ~a year of 1D), and the candle stream sends one a minute. So the forming
+  bar is folded from its finished 1m candles (`fold`; Gemini's minutes add
+  up exactly to its hours, checked 23/23) and live trades from the `l2`
+  subscription carry on from the end of the newest minute (the first `l2`
+  message's 100 latest trades cover REST's lag). Its list needs one
+  details request per pair (tick, base, quote) at 120 a minute: ~3 min,
+  daily, on the lists' thread; more than 3 failures fail the list, since a
+  missing pair counts as delisted.
+- **Books:** see `docs/notes/strategies.md` → Order flow. Live: 60 s, 0
+  resyncs (Bitfinex's checksum every few seconds).
+- **Coinbase fix found on the way:** asked for a candle window past now,
+  Coinbase now returns bars from the future; `Coinbase::window` clamps to
+  now and drops them.
+
+## Open interest (Dec 2026)
+Asked for by the GHOST Market State Reader (issue #78), which reads
+TradingView's OI tickers. A perpetual's open interest is a ticker of its own,
+TradingView's name: the perp's id and `_OI` (`BYBIT:BTCUSDT.P_OI`;
+`opentern_core::oi_perp`, `open_interest`). `oi.rs` serves it (routed first in
+`provider_for`); the bundled Open Interest indicator draws the chart's one
+(below).
+- **Terms (read 10 Dec 2026):** Bybit's API terms (no reselling or
+  repackaging), Binance's (personal or internal use), OKX's API agreement
+  §9.4 (personal use; no redistribution, no "aggregator") and Hyperliquid's
+  (reasonable rates) all allow it for each user's own fetching. **No combined
+  OI across exchanges**, for the same reason as no aggregated prices
+  (AGENTS.md); a user's own script may add them up.
+- **Units as TradingView's** (so scripts written there convert the same):
+  Binance and Bybit in the coin, OKX and Hyperliquid in dollars
+  (`oi_in_usd`); the symbol's currency says which.
+- **Sources:** Bybit `/v5/market/open-interest` (5m–1D, back to 2020, 200 a
+  request); Binance `/futures/data/openInterestHist` (5m–1D, last 30 days, 500
+  a request; its own limit, `limits::BINANCE_FUTURES_DATA`); OKX
+  `/api/v5/rubik/stat/contracts/open-interest-history` (5m–1D, latest 1,440
+  each, `oiUsd`; `limits::OKX_STATS`); Hyperliquid: only now
+  (`metaAndAssetCtxs`, `openInterest × markPx`).
+- **Bars:** a bar opens at the reading at its start and closes at the next
+  bar's (`to_bars`); the forming one closes at the open interest now. Months
+  come from days.
+- **Recorded:** what has no history (1m everywhere, all of Hyperliquid) is the
+  live reading, polled every 30 s while followed, and the cache keeps it.
+  `Provider::recorded()`: the cache is never thrown away for being behind
+  (tops up at most 5,000 bars back), and a reading (O=H=L=C) goes into the
+  bar it falls in (`oi::observe`, in `Session::tick`/`load` and
+  `fetch_bars`), keeping its open.
+- **Left out of:** price feeds (`feed_of`: watchlists ask for its daily bars),
+  order books, spot `successor`, Binance's spot batch in `peek`, lot sizes.
+- **Search:** "BTC OI", "SOL open interest" or `BTCUSDT.P_OI` lists the OI of
+  the perps found (`oi_query`).
+- **Scripts:** `feeds.rs` uppercases the exchange prefix, so TradingView's
+  `"Binance:BTCUSDT.P_OI"` works.
+- **Checked live** (`open_interest_from_each_exchange`): Bybit and
+  Hyperliquid. Not from here: Binance's futures host is blocked on the Jio
+  network, and OKX's www host too, while its other hosts answer the history
+  endpoint with an empty list (the current value works, so an OKX OI chart
+  records). Rerun on another network.
